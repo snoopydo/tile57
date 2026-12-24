@@ -782,6 +782,15 @@ pub fn build(b: *std.Build) void {
         lib_only_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
     }
 
+    const dll = b.addLibrary(.{
+        .name = "tile57",
+        .linkage = .dynamic,
+        .root_module = lib_mod,
+    });
+    const dll_step = b.step("dll", "Build tile57.dll for Windows / P/Invoke");
+    dll_step.dependOn(&b.addInstallArtifact(dll, .{}).step);
+
+
     // The offline baker / inspector CLI. It runs the embedded-Lua S-101 portrayal
     // so baked tiles get full S-101 styling (not the classify() fallback), so —
     // unlike the unit tests — its engine module is bake_root.zig (root.zig +
