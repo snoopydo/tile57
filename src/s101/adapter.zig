@@ -75,7 +75,7 @@ const NodeBuilder = struct {
     children: std.ArrayList(ChildEntry) = .empty,
 
     fn addSimple(self: *NodeBuilder, code: []const u8, value: []const u8) !void {
-        const v = std.mem.trim(u8, value, " ");
+        const v = trimValue(value);
         if (v.len == 0) return;
         try self.simple.append(self.a, .{ .name = code, .value = v });
     }
@@ -124,6 +124,7 @@ const complex_from_simple = [_]ComplexFromSimple{
     .{ .code = s57.ATTR_VERCCL, .complex = "verticalClearanceClosed", .sub = "verticalClearanceValue" },
     .{ .code = s57.ATTR_VERCLR, .complex = "verticalClearanceFixed", .sub = "verticalClearanceValue" },
     .{ .code = s57.ATTR_VERCOP, .complex = "verticalClearanceOpen", .sub = "verticalClearanceValue" },
+    .{ .code = s57.ATTR_VERCSA, .complex = "verticalClearanceSafe", .sub = "verticalClearanceValue" },
     .{ .code = s57.ATTR_HORCLR, .complex = "horizontalClearanceFixed", .sub = "horizontalClearanceValue" },
     // Current velocity (knots) -> speed.speedMaximum: CurrentNonGravitational /
     // TidalStreamFloodEbb read feature.speed.speedMaximum to place the "%4.1f kn"
@@ -132,7 +133,9 @@ const complex_from_simple = [_]ComplexFromSimple{
 };
 
 pub const Adapted = struct {
-    feature_index: usize, // index into cell.features (for geometry)
+    // Index into cell.features (for geometry). A bridge can have two entries, its
+    // Bridge and its span: portray.zig joins their instruction streams.
+    feature_index: usize,
     code: []const u8, // S-101 feature class name (== rule file name)
     primitive: []const u8, // "Point" | "Curve" | "Surface"
     // The synthesized attribute tree: root.simple = the feature's own simple attrs
@@ -146,15 +149,17 @@ pub const Adapted = struct {
     points: []const [3]f64 = &.{},
 };
 
-// --- Derived depth attributes (S-52 DEPVAL) --------------------------------
-// Under/awash dangers (Obstruction/Wreck/UnderwaterAwashRock) of unknown depth
-// make OBSTRN07/WRECKS05 error ("arithmetic on a nil Value") because they hard-
-// require a depth. The danger inherits the shoalest DRVAL1 of the DEPARE/DRGARE it
-// lies in. Port of internal/engine/portrayal/s101depth.go (DepthIndex/DerivedAttrs).
+// --- Derived depth attributes (S-101 DCEG 30.1 and 30.4) -------------------
+// OBSTRN07 and WRECKS05 need a depth for each danger. A danger with no VALSOU has
+// defaultClearanceDepth, and UDWHAZ05 compares surroundingDepth with the safety
+// contour. S-57 has neither, so they are derived here from the attributes of the
+// danger and the DRVAL1 of each DEPARE/DRGARE that it lies on.
 
 const DepthArea = struct {
     drval1: f64,
     has_drval1: bool,
+    /// An unsurveyed area (UNSARE), which has no depth.
+    unsurveyed: bool = false,
     rings: []const []s57.LonLat, // first part is the exterior ring
     min_lon: f64,
     min_lat: f64,
@@ -162,29 +167,63 @@ const DepthArea = struct {
     max_lat: f64,
 };
 
+const OBJL_UNSARE: u16 = 154;
+
 const DepthIndex = struct {
     areas: []const DepthArea,
 
-    /// Smallest (shoalest) DRVAL1 among the depth areas CONTAINING (lon,lat); null
-    /// if the point lies in no depth area with a known DRVAL1 (depth then unknown).
-    fn shoalestDrval1(self: DepthIndex, lon: f64, lat: f64) ?f64 {
-        var best: f64 = 0;
-        var found = false;
+    /// The shoalest and the deepest DRVAL1 of the areas that danger `f` lies on. An
+    /// unsurveyed area, and an area with no DRVAL1, can have any depth. One such area
+    /// makes both unknown. For the shoalest one this is S-101 DCEG 30.1. For the
+    /// deepest one DCEG 30.4 and S-52 PresLib 13.2.19 ask for 0, which is unsafe water:
+    /// the danger then loses the isolated danger symbol and leaves the display base.
+    /// tile57 differs on purpose, because a known danger must stay on the standard
+    /// display. UDWHAZ05 takes an unknown depth as safe water. Both are null with no
+    /// area too.
+    ///
+    /// One case is as in S-52 and the plots of S-64 5.1: a danger with a known depth
+    /// (VALSOU) that lies partly in an unsurveyed area. The part with a known depth
+    /// decides alone. A danger with no other part has null.
+    fn below(self: DepthIndex, a: std.mem.Allocator, cell: *const s57.Cell, f: s57.Feature) !DepthsBelow {
+        var out = DepthsBelow{};
+        var unknown = false;
+        var unsurveyed = false;
+        const known_danger = attrTrim(f, s57.ATTR_VALSOU).len > 0;
+        const shape = if (f.prim == 1) blk: {
+            const p = cell.pointGeometry(f) orelse return out;
+            break :blk Shape{ .point = p };
+        } else blk: {
+            const parts = try cell.lineGeometryParts(a, f);
+            break :blk if (f.prim == 2) Shape{ .line = parts } else Shape{ .area = parts };
+        };
+        // The bounds of a line or an area, to pass each depth area that is not near it.
+        const bounds: ?[4]f64 = switch (shape) {
+            .point => null,
+            .line, .area => |parts| boundsOf(parts),
+        };
         for (self.areas) |area| {
-            if (!area.has_drval1) continue;
-            if (lon < area.min_lon or lon > area.max_lon or lat < area.min_lat or lat > area.max_lat) continue;
-            if (s57.pointInRingsEvenOdd(lon, lat, area.rings)) {
-                if (!found or area.drval1 < best) {
-                    best = area.drval1;
-                    found = true;
-                }
+            if (bounds) |b| {
+                if (b[0] > area.max_lon + ON_BOUNDARY or b[2] < area.min_lon - ON_BOUNDARY or
+                    b[1] > area.max_lat + ON_BOUNDARY or b[3] < area.min_lat - ON_BOUNDARY) continue;
             }
+            if (!try liesOn(a, shape, area)) continue;
+            if (!area.has_drval1) {
+                if (area.unsurveyed and known_danger) unsurveyed = true else unknown = true;
+                continue;
+            }
+            out.shoalest = @min(out.shoalest orelse area.drval1, area.drval1);
+            out.deepest = @max(out.deepest orelse area.drval1, area.drval1);
         }
-        return if (found) best else null;
+        // The unsurveyed part counts as 0 m (S-101 DCEG 30.4). So a danger that is partly
+        // on ground that dries has its sign when the dangers in shallow water are on.
+        if (unsurveyed) if (out.deepest) |d| {
+            out.deepest = @max(d, 0);
+        };
+        return if (unknown) .{} else out;
     }
 
     /// Whether (lon,lat) lies inside ANY indexed area (depth value irrelevant).
-    /// Used for the inTheWater land/water test over the LNDARE and DEPARE indices.
+    /// Used for the inTheWater land/water test over the land and water indices.
     fn containsPoint(self: DepthIndex, lon: f64, lat: f64) bool {
         for (self.areas) |area| {
             if (lon < area.min_lon or lon > area.max_lon or lat < area.min_lat or lat > area.max_lat) continue;
@@ -194,8 +233,157 @@ const DepthIndex = struct {
     }
 };
 
+const DepthsBelow = struct { shoalest: ?f64 = null, deepest: ?f64 = null };
+
+const Shape = union(enum) {
+    point: s57.LonLat,
+    line: []const []s57.LonLat,
+    area: []const []s57.LonLat,
+};
+
+/// A position this near to a boundary, in degrees (about 0.1 m), is on the boundary.
+/// Objects that share an edge have the same vertices, so this is only for the
+/// rounding of the coordinates and of the intersections.
+const ON_BOUNDARY: f64 = 1e-6;
+
+/// Whether a danger lies on a depth area (S-52 PresLib 13.2.19: the area intersects or
+/// includes the danger). A point or a line on the boundary of an area lies on it. A
+/// danger area must share more than its boundary with the depth area.
+fn liesOn(a: std.mem.Allocator, danger: Shape, area: DepthArea) !bool {
+    switch (danger) {
+        .point => |p| {
+            if (p.lon() < area.min_lon - ON_BOUNDARY or p.lon() > area.max_lon + ON_BOUNDARY or
+                p.lat() < area.min_lat - ON_BOUNDARY or p.lat() > area.max_lat + ON_BOUNDARY) return false;
+            return s57.pointInRingsEvenOdd(p.lon(), p.lat(), area.rings) or onBoundary(p, area.rings);
+        },
+        .line => |parts| return runInside(a, parts, area.rings, true),
+        .area => |rings| {
+            if (try runInside(a, rings, area.rings, false)) return true;
+            // No part of the boundary of the danger is inside the depth area, so the
+            // two overlap only when the danger covers the whole depth area.
+            if (try runInside(a, area.rings, rings, false)) return true;
+            // The two boundaries can be the same.
+            const p = s57.areaRepresentativePoint(a, rings) orelse return false;
+            return s57.pointInRingsEvenOdd(p.lon(), p.lat(), area.rings) and !onBoundary(p, area.rings);
+        },
+    }
+}
+
+fn boundsOf(rings: []const []s57.LonLat) [4]f64 {
+    const inf = std.math.inf(f64);
+    var b = [4]f64{ inf, inf, -inf, -inf };
+    for (rings) |ring| for (ring) |p| {
+        b = .{ @min(b[0], p.lon()), @min(b[1], p.lat()), @max(b[2], p.lon()), @max(b[3], p.lat()) };
+    };
+    return b;
+}
+
+fn segmentMeets(p: s57.LonLat, q: s57.LonLat, b: [4]f64) bool {
+    return @max(p.lon(), q.lon()) >= b[0] - ON_BOUNDARY and @min(p.lon(), q.lon()) <= b[2] + ON_BOUNDARY and
+        @max(p.lat(), q.lat()) >= b[1] - ON_BOUNDARY and @min(p.lat(), q.lat()) <= b[3] + ON_BOUNDARY;
+}
+
+fn onSegment(p: s57.LonLat, s: [2]s57.LonLat) bool {
+    if (!segmentMeets(s[0], s[1], .{ p.lon(), p.lat(), p.lon(), p.lat() })) return false;
+    const dx = s[1].lon() - s[0].lon();
+    const dy = s[1].lat() - s[0].lat();
+    const len2 = dx * dx + dy * dy;
+    const t = if (len2 == 0) 0 else std.math.clamp(((p.lon() - s[0].lon()) * dx + (p.lat() - s[0].lat()) * dy) / len2, 0, 1);
+    return std.math.hypot(p.lon() - s[0].lon() - t * dx, p.lat() - s[0].lat() - t * dy) <= ON_BOUNDARY;
+}
+
+fn onBoundary(p: s57.LonLat, rings: []const []s57.LonLat) bool {
+    const lat = p.lat();
+    for (rings) |ring| {
+        if (ring.len == 0) continue;
+        var v = ring[ring.len - 1];
+        for (ring) |w| {
+            // Most segments are clear of the latitude of `p`.
+            const clear = @min(v.lat(), w.lat()) > lat + ON_BOUNDARY or @max(v.lat(), w.lat()) < lat - ON_BOUNDARY;
+            if (!clear and onSegment(p, .{ v, w })) return true;
+            v = w;
+        }
+    }
+    return false;
+}
+
+/// Whether some length of the lines `parts` is inside `rings`. A length on the boundary
+/// of `rings` counts only with `boundary_counts`.
+///
+/// Each segment is cut where it meets the boundary. All of a line between two cuts is on
+/// one side, so one position of it gives the answer for the length to the next cut.
+fn runInside(a: std.mem.Allocator, parts: []const []s57.LonLat, rings: []const []s57.LonLat, boundary_counts: bool) !bool {
+    const pb = boundsOf(parts);
+    const rb = boundsOf(rings);
+    if (pb[0] > rb[2] or pb[2] < rb[0] or pb[1] > rb[3] or pb[3] < rb[1]) return false;
+    // The boundary segments near the lines.
+    var near = std.ArrayList([2]s57.LonLat).empty;
+    defer near.deinit(a);
+    for (rings) |ring| for (ring, 0..) |v, i| {
+        const w = ring[(i + 1) % ring.len];
+        if (segmentMeets(v, w, pb)) try near.append(a, .{ v, w });
+    };
+    var cuts = std.ArrayList(f64).empty;
+    defer cuts.deinit(a);
+    for (parts) |part| {
+        if (part.len < 2) continue;
+        var known = false; // the length since the last cut has its answer: outside
+        for (part[0 .. part.len - 1], part[1..]) |p, q| {
+            const dx = q.lon() - p.lon();
+            const dy = q.lat() - p.lat();
+            const len = std.math.hypot(dx, dy);
+            if (len == 0) continue;
+            // A segment that is clear of the bounds of `rings` is outside.
+            if (!segmentMeets(p, q, rb)) {
+                known = true;
+                continue;
+            }
+            cuts.clearRetainingCapacity();
+            const sb = [4]f64{ @min(p.lon(), q.lon()), @min(p.lat(), q.lat()), @max(p.lon(), q.lon()), @max(p.lat(), q.lat()) };
+            for (near.items) |s| {
+                if (!segmentMeets(s[0], s[1], sb)) continue;
+                // An end of the boundary segment on this segment.
+                for (s) |v| {
+                    if (onSegment(v, .{ p, q })) try cuts.append(a, ((v.lon() - p.lon()) * dx + (v.lat() - p.lat()) * dy) / (len * len));
+                }
+                // An end of this segment on the boundary segment.
+                if (onSegment(p, s)) try cuts.append(a, 0);
+                if (onSegment(q, s)) try cuts.append(a, 1);
+                const ex = s[1].lon() - s[0].lon();
+                const ey = s[1].lat() - s[0].lat();
+                const det = dx * ey - dy * ex;
+                if (det == 0) continue;
+                const ox = s[0].lon() - p.lon();
+                const oy = s[0].lat() - p.lat();
+                const t = (ox * ey - oy * ex) / det;
+                const u = (ox * dy - oy * dx) / det;
+                if (t >= 0 and t <= 1 and u >= 0 and u <= 1) try cuts.append(a, t);
+            }
+            if (cuts.items.len == 0 and known) continue;
+            try cuts.appendSlice(a, &.{ 0, 1 });
+            std.mem.sort(f64, cuts.items, {}, std.sort.asc(f64));
+            var from: f64 = 0;
+            for (cuts.items) |c| {
+                const to = std.math.clamp(c, 0, 1);
+                if ((to - from) * len <= ON_BOUNDARY and to < 1) continue;
+                if (to > from) {
+                    const mid = s57.LonLat.init(p.lon() + dx * (from + to) / 2, p.lat() + dy * (from + to) / 2);
+                    const on = for (near.items) |s| {
+                        if (onSegment(mid, s)) break true;
+                    } else false;
+                    if (if (on) boundary_counts else s57.pointInRingsEvenOdd(mid.lon(), mid.lat(), rings)) return true;
+                }
+                from = to;
+            }
+            // A cut at the end of this segment starts a new length.
+            known = cuts.items[cuts.items.len - 2] < 1;
+        }
+    }
+    return false;
+}
+
 /// Index the cell's polygons of the given S-57 object classes (rings + DRVAL1 +
-/// bbox), for the shoalest-depth and point-in-area lookups. Allocates into `a`.
+/// bbox), for the depth and point-in-area lookups. Allocates into `a`.
 fn buildAreaIndex(a: std.mem.Allocator, cell: *const s57.Cell, objls: []const u16) ![]DepthArea {
     var areas = std.ArrayList(DepthArea).empty;
     for (cell.features) |f| {
@@ -205,6 +393,7 @@ fn buildAreaIndex(a: std.mem.Allocator, cell: *const s57.Cell, objls: []const u1
         var da = DepthArea{
             .drval1 = 0,
             .has_drval1 = false,
+            .unsurveyed = f.objl == OBJL_UNSARE,
             .rings = rings,
             .min_lon = rings[0][0].lon(),
             .min_lat = rings[0][0].lat(),
@@ -226,12 +415,46 @@ fn buildAreaIndex(a: std.mem.Allocator, cell: *const s57.Cell, objls: []const u1
     return areas.items;
 }
 
-/// A danger feature's representative point: its node for a point primitive, else
-/// the area representative point of its assembled parts.
+/// A structure's representative point: its node for a point primitive, the middle of
+/// its longest part for a line, else the area representative point of its parts. The
+/// centre of a line that bends can be off the line: the top of a slope along the bank
+/// of a river has its centre in the river.
 fn representativePoint(a: std.mem.Allocator, cell: *const s57.Cell, f: s57.Feature) ?s57.LonLat {
     if (f.prim == 1) return cell.pointGeometry(f);
     const parts = cell.lineGeometryParts(a, f) catch return null;
+    if (f.prim == 2) return middleOfLine(parts);
     return s57.areaRepresentativePoint(a, parts);
+}
+
+/// The middle of the longest part of a line, by length in degrees with the longitude
+/// scaled to the latitude.
+fn middleOfLine(parts: []const []const s57.LonLat) ?s57.LonLat {
+    var longest: []const s57.LonLat = &.{};
+    var length: f64 = 0;
+    for (parts) |part| {
+        var l: f64 = 0;
+        for (part[@min(1, part.len)..], 0..) |q, i| l += segmentLength(part[i], q);
+        if (longest.len == 0 or l > length) {
+            longest = part;
+            length = l;
+        }
+    }
+    if (longest.len == 0) return null;
+    var left = length / 2;
+    for (longest[1..], 0..) |q, i| {
+        const p = longest[i];
+        const l = segmentLength(p, q);
+        if (l > 0 and l >= left) {
+            const t = left / l;
+            return s57.LonLat.init(p.lon() + (q.lon() - p.lon()) * t, p.lat() + (q.lat() - p.lat()) * t);
+        }
+        left -= l;
+    }
+    return longest[longest.len - 1];
+}
+
+fn segmentLength(p: s57.LonLat, q: s57.LonLat) f64 {
+    return std.math.hypot((q.lon() - p.lon()) * @cos(p.lat() * std.math.pi / 180.0), q.lat() - p.lat());
 }
 
 // --- TOPMAR folding (S-52 TOPMAR02) ----------------------------------------
@@ -273,10 +496,59 @@ fn isTopmarkParent(objl: u16) bool {
         std.mem.eql(u8, acr, "LITFLT");
 }
 
+/// True when the TOPMAR feature `topmark` is the topmark of `f`: the two are at
+/// one position, and the class of `f` has a topmark. The display draws it with
+/// `f`, so no drawing names the TOPMAR feature itself.
+pub fn isTopmarkOf(cell: *const s57.Cell, topmark: s57.Feature, f: s57.Feature) bool {
+    if (topmark.objl != s57.OBJL_TOPMAR or f.prim != 1 or !isTopmarkParent(f.objl)) return false;
+    const x = cell.pointGeometry(topmark) orelse return false;
+    const y = cell.pointGeometry(f) orelse return false;
+    return x.lon_e7 == y.lon_e7 and x.lat_e7 == y.lat_e7;
+}
+
 fn isDangerCode(code: []const u8) bool {
     return std.mem.eql(u8, code, "Obstruction") or
         std.mem.eql(u8, code, "Wreck") or
         std.mem.eql(u8, code, "UnderwaterAwashRock");
+}
+
+/// The depth that stands for the unknown depth of a danger. S-57 has no attribute for
+/// it, so it has the values of S-101 DCEG 30.1. They follow S-52 PresLib 13.2.3
+/// (DEPVAL02), 13.2.5 (OBSTRN07), and 13.2.20 (WRECKS05). `least_depth` is the DRVAL1
+/// of the depth area below the danger, or null when that is unknown.
+///
+/// The least depth stands for the danger only when the chart says that the danger is
+/// always under water (WATLEV 3) and is not shoaler than the depth area (EXPSOU 1 or
+/// 3). A missing EXPSOU says nothing about the danger. Each other case has a fail-safe
+/// value of 0.1 m or less, so the danger is shoaler than the safety contour. The
+/// exception is a non-dangerous wreck, which has at least 20.1 m of water over it.
+/// (S-52 has 0.01 m where S-101 has 0.1 m. S-101 depths have steps of 0.1 m.)
+///
+/// This function is the one place that decides for an S-57 chart. The catalogue has its
+/// own copy of the rule (DEPVAL02.lua), which runs only for a danger with no
+/// defaultClearanceDepth. An S-57 chart has no such danger. The copy differs in two
+/// points, and each makes a danger less visible: it takes the deepest depth area below
+/// the danger as its depth, and it gives no depth to a danger that is always dry
+/// (WATLEV 1 or 2), which then has no alert and leaves the display base.
+fn defaultClearanceDepth(code: []const u8, f: s57.Feature, least_depth: ?f64) f64 {
+    const watlev = firstListVal(attrTrim(f, s57.ATTR_WATLEV));
+    const expsou = firstListVal(attrTrim(f, s57.ATTR_EXPSOU));
+    if (least_depth) |d| {
+        if (watlev == 3 and (expsou == 1 or expsou == 3)) return d;
+    }
+
+    if (std.mem.eql(u8, code, "Wreck")) {
+        const catwrk = attrTrim(f, s57.ATTR_CATWRK);
+        if (catwrk.len == 0) return if (watlev == 3 or watlev == 5) 0 else -15;
+        if (firstListVal(catwrk) != 1) return -15;
+        // The wreck is not dangerous. In deep water it can rise 66 m from the seabed.
+        const over_wreck = (least_depth orelse 0) - 66;
+        return @max(20.1, @round(over_wreck * 100) / 100);
+    }
+
+    const foul_area = std.mem.eql(u8, code, "Obstruction") and firstListVal(attrTrim(f, s57.ATTR_CATOBS)) == 6;
+    if (foul_area or watlev == 3) return 0.1;
+    return if (watlev == 5) 0 else -15;
 }
 
 // S-101 structure classes whose rule branches on feature.inTheWater (a producer-
@@ -296,6 +568,14 @@ fn listHasStr(list: []const []const u8, want: []const u8) bool {
 
 fn fmtFloat(a: std.mem.Allocator, v: f64) ![]const u8 {
     return std.fmt.allocPrint(a, "{d}", .{v});
+}
+
+/// The degrees of a VALLMA, which S-57 gives in minutes (S-65 Annex B 3.1.2), or
+/// "" when it is not a number.
+fn anomalyDegrees(a: std.mem.Allocator, minutes: []const u8) ![]const u8 {
+    const v = std.fmt.parseFloat(f64, minutes) catch return "";
+    if (!std.math.isFinite(v)) return "";
+    return fmtFloat(a, @round(v / 60 * 1e4) / 1e4);
 }
 
 /// S-57 object class (OBJL) -> S-101 feature class code, via the Feature
@@ -322,9 +602,15 @@ fn primitiveName(prim: u8) []const u8 {
 // sectorLimit/directionalCharacter tree, and every light reads rhythmOfLight for its
 // characteristic text. We synthesize both from the S-57 LIGHTS simple attributes.
 
+/// The value of an attribute without the space around it. A producer can end a
+/// text with a line break, and the font has no sign for one.
+pub fn trimValue(value: []const u8) []const u8 {
+    return std.mem.trim(u8, value, " \t\r\n");
+}
+
 /// Trimmed value of S-57 attribute `code` on `f`, or "" if absent.
 fn attrTrim(f: s57.Feature, code: u16) []const u8 {
-    return std.mem.trim(u8, f.attr(code) orelse "", " ");
+    return trimValue(f.attr(code) orelse "");
 }
 
 /// Whether the S-57 comma-separated list value `csv` contains the integer `want`.
@@ -338,15 +624,85 @@ fn hasListVal(csv: []const u8, want: i64) bool {
     return false;
 }
 
+/// The sector of a light: the bearing from seaward of its first limit, and
+/// its width clockwise from there. Both are in degrees.
+const LightSector = struct {
+    start: f64,
+    width: f64,
+
+    /// A difference of bearings below this is a rounding error. SECTR1 and
+    /// SECTR2 have a resolution of 0.01 degrees.
+    const eps = 1e-6;
+
+    /// Whether the two sectors have more than a limit in common.
+    fn overlaps(self: LightSector, other: LightSector) bool {
+        return @mod(other.start - self.start, 360.0) < self.width - eps or
+            @mod(self.start - other.start, 360.0) < other.width - eps;
+    }
+};
+
+/// The sectors of the lights at each position (pointLocKey).
+const SectorIndex = std.StringHashMap(std.ArrayList(LightSector));
+
+fn buildSectorIndex(a: std.mem.Allocator, cell: *const s57.Cell) !SectorIndex {
+    var idx = SectorIndex.init(a);
+    for (cell.features) |f| {
+        if (f.objl != s57.OBJL_LIGHTS) continue;
+        const sector = lightSector(f) orelse continue;
+        const pt = cell.pointGeometry(f) orelse continue;
+        const slot = try idx.getOrPut(try pointLocKey(a, pt));
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(a, sector);
+    }
+    return idx;
+}
+
+/// Whether the arc of `sector` must move out from 20 mm to 25 mm: a wider
+/// sector at the same position overlaps it, and the two arcs are on each
+/// other at 20 mm (the loop for co-located lights of LIGHTS06, S-52 13.2.4).
+/// S-101 has the result as sectorArcExtension.
+fn arcExtended(sector: LightSector, at_position: []const LightSector) bool {
+    for (at_position) |other| {
+        if (other.width > sector.width + LightSector.eps and sector.overlaps(other)) return true;
+    }
+    return false;
+}
+
+/// The sector of LIGHTS feature `f`, or null when its limits make no sector
+/// (LIGHTS06, S-52 13.2.4): a limit is absent, the two limits are equal, or
+/// they are 0 and 360. A limit that is not a number counts as absent.
+fn lightSector(f: s57.Feature) ?LightSector {
+    const one = sectorLimit(f, s57.ATTR_SECTR1) orelse return null;
+    const two = sectorLimit(f, s57.ATTR_SECTR2) orelse return null;
+    const width = @mod(two - one, 360.0);
+    if (width < LightSector.eps or width > 360.0 - LightSector.eps) return null;
+    return .{ .start = one, .width = width };
+}
+
+fn sectorLimit(f: s57.Feature, code: u16) ?f64 {
+    const v = std.fmt.parseFloat(f64, attrTrim(f, code)) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+/// Whether LIGHTS feature `f` marks a direction to steer: a directional light
+/// (CATLIT 1) or a moire effect light (CATLIT 16), which is a type of
+/// directional light.
+fn isDirectional(f: s57.Feature) bool {
+    return hasListVal(attrTrim(f, s57.ATTR_CATLIT), 1) or isMoire(f);
+}
+
+fn isMoire(f: s57.Feature) bool {
+    return hasListVal(attrTrim(f, s57.ATTR_CATLIT), 16);
+}
+
 /// S-101 light class for an S-57 LIGHTS feature (port of complex.go resolveLightClass):
-/// two sector limits OR a directional light -> LightSectored (sector legs/arcs +
+/// limits that make a sector OR a directional light -> LightSectored (sector legs/arcs +
 /// directional characters); air obstruction / fog detector -> their dedicated rules;
 /// everything else an all-around light.
 fn resolveLightClass(f: s57.Feature) []const u8 {
-    if (attrTrim(f, s57.ATTR_SECTR1).len > 0 and attrTrim(f, s57.ATTR_SECTR2).len > 0)
-        return "LightSectored";
+    if (lightSector(f) != null) return "LightSectored";
     const catlit = attrTrim(f, s57.ATTR_CATLIT);
-    if (hasListVal(catlit, 1)) return "LightSectored"; // directional function
+    if (isDirectional(f)) return "LightSectored"; // directional function, moire effect
     if (hasListVal(catlit, 6)) return "LightAirObstruction";
     if (hasListVal(catlit, 7)) return "LightFogDetector";
     return "LightAllAround";
@@ -365,10 +721,16 @@ fn resolveLightClass(f: s57.Feature) []const u8 {
 //     DepthNoBottomFound; SOUNDG is emitted as a multipoint upstream of this adapter,
 //     so here — Wreck/Obstruction/UnderwaterAwashRock — the attribute simply drops.)
 //
+//   CATCBL: 4 (telephone) and 5 (telegraph) have the one value 10
+//     (telecommunications cable) in S-101.
+//   CONRAD: radarConspicuous is a boolean. 1 (radar conspicuous) and 3 (radar
+//     conspicuous, has a radar reflector) are true, and 2 is false (DCEG 2.4.10).
+//
 // TECSOU is an S-57 list, so map element-wise and rejoin; an all-dropped list (or a
 // single dropped value) yields "" and the caller omits the attribute.
 fn s65RemapValue(a: std.mem.Allocator, code: u16, v: []const u8) ![]const u8 {
-    if (code != s57.ATTR_TECSOU and code != s57.ATTR_QUASOU) return v;
+    if (code == s57.ATTR_CONRAD) return if (hasListVal(v, 1) or hasListVal(v, 3)) "true" else if (hasListVal(v, 2)) "false" else "";
+    if (code != s57.ATTR_TECSOU and code != s57.ATTR_QUASOU and code != s57.ATTR_CATCBL) return v;
     var out = std.ArrayList(u8).empty;
     var it = std.mem.splitScalar(u8, v, ',');
     while (it.next()) |p| {
@@ -380,6 +742,10 @@ fn s65RemapValue(a: std.mem.Allocator, code: u16, v: []const u8) ![]const u8 {
             continue;
         };
         const mapped: ?i64 = switch (code) {
+            s57.ATTR_CATCBL => switch (n) {
+                4, 5 => 10, // telephone, telegraph -> telecommunications cable
+                else => n,
+            },
             s57.ATTR_TECSOU => switch (n) {
                 6, 7 => null, // prohibited in S-101
                 14 => 17, // computer generated -> hyperspectral imagery
@@ -406,12 +772,29 @@ fn s65RemapValue(a: std.mem.Allocator, code: u16, v: []const u8) ![]const u8 {
 /// drop (null, as does the 0 "absent" aggregate). Applied to the featureQuapos
 /// aggregate; the low-accuracy dashed-line switch reads that raw aggregate directly
 /// (scene), so this remap only shapes the value carried in the adapted feature model.
-fn s65RemapQuapos(q: i32) ?i64 {
+pub fn s65RemapQuapos(q: i32) ?i64 {
     return switch (q) {
         3, 4, 6, 7, 8, 9, 11 => 4,
         5 => 5,
         else => null, // 0 absent; 1/2/10 have no S-101 equivalent
     };
+}
+
+fn nodeKey(rcnm: u8, rcid: u32) u64 {
+    return (@as(u64, rcnm) << 32) | rcid;
+}
+
+/// QUAPOS of the node that gives point feature `f` its position (Cell.pointGeometry), or
+/// 0 when the node has none.
+fn nodeQuapos(cell: *const s57.Cell, quapos: *const std.AutoHashMap(u64, i32), f: s57.Feature) i32 {
+    if (quapos.count() == 0) return 0;
+    for (f.refs) |ref| {
+        for ([_]u8{ ref.name.rcnm, s57.RCNM_VI, s57.RCNM_VC }) |rcnm| {
+            const key = nodeKey(rcnm, ref.name.rcid);
+            if (cell.nodes.contains(key)) return quapos.get(key) orelse 0;
+        }
+    }
+    return 0;
 }
 
 /// Drop enumerate values not on the S-101 per-class permitted list (FeatureCatalogue
@@ -451,8 +834,8 @@ fn filterPermitted(a: std.mem.Allocator, class: []const u8, attr: []const u8, v:
 // sync: the coverage tool reports the read-side at-risk view, this enforces the write
 // side). SOUNDG/EXPSOU never fires here (SOUNDG is skipped upstream as a multipoint);
 // it is kept for a 1:1 correspondence with the coverage table.
-const AttrDrop = struct { obj: []const u8, acr: []const u8 };
-const DROP_ATTRS = [_]AttrDrop{
+pub const AttrDrop = struct { obj: []const u8, acr: []const u8 };
+pub const DROP_ATTRS = [_]AttrDrop{
     .{ .obj = "DEPARE", .acr = "QUASOU" },
     .{ .obj = "CBLSUB", .acr = "DRVAL1" },
     .{ .obj = "CBLSUB", .acr = "DRVAL2" },
@@ -532,13 +915,122 @@ fn buildSurfaceCharacteristics(a: std.mem.Allocator, children: *std.ArrayList(Ch
 /// classes (no single alias). Port of complex.go resolveMooringClass.
 fn resolveMooringClass(f: s57.Feature) ?[]const u8 {
     const code: []const u8 = switch (firstListVal(attrTrim(f, s57.ATTR_CATMOR))) {
+        4 => "ShorelineConstruction", // tie-up wall
         1, 2 => "Dolphin", // dolphin, deviation dolphin
         3 => "Bollard",
-        6 => "MooringTrot", // chain / wire / cable
+        // A chain, wire, or cable. The class of a submarine cable has a line only.
+        6 => if (f.prim == 2) "CableSubmarine" else "MooringTrot",
         7 => "MooringBuoy",
-        else => "Pile", // post or pile (5), tie-up wall (4), unknown
+        else => "Pile", // post or pile (5), unknown
     };
     return if (catalogue.hasFeature(code)) code else null;
+}
+
+/// True when BOYSPP `f` marks a new wreck: a general warning mark (CATSPM 27)
+/// in blue and yellow (COLOUR 5,6) vertical stripes (COLPAT 2), with a
+/// buoy shape that the S-101 class permits (BOYSHP 1 to 6). S-65 §12.4.1.1.
+fn isEmergencyWreckBuoy(f: s57.Feature) bool {
+    const shape = firstListVal(attrTrim(f, s57.ATTR_BOYSHP));
+    if (shape < 1 or shape > 6) return false;
+    if (!isOnlyVal(attrTrim(f, s57.ATTR_CATSPM), 27)) return false;
+    if (!isOnlyVal(attrTrim(f, s57.ATTR_COLPAT), 2)) return false;
+    return std.mem.eql(u8, attrTrim(f, s57.ATTR_COLOUR), "5,6");
+}
+
+const OBJL_NEWOBJ: u16 = 163;
+const ATTR_CLSNAM: u16 = 191;
+const ATTR_SYMINS: u16 = 192;
+
+/// The names of the virtual aids of S-57 (UOC table 12.6), and the value of
+/// virtualAISAidToNavigationType for each. A lateral aid has the same name in
+/// the two IALA regions, and other colours. The mark in its drawing (SYMINS)
+/// says which region it is. The symbols of the values 7 and 8 are the lateral
+/// marks of region B, and the feature catalogue names these values "preferred
+/// channel".
+const virtual_aids = [_]struct { name: []const u8, mark: []const u8 = "", type: []const u8 }{
+    .{ .name = "North Cardinal", .type = "1" },
+    .{ .name = "East Cardinal", .type = "2" },
+    .{ .name = "South Cardinal", .type = "3" },
+    .{ .name = "West Cardinal", .type = "4" },
+    .{ .name = "Port Lateral", .mark = "SY(BOYLAT24)", .type = "5" },
+    .{ .name = "Starboard Lateral", .mark = "SY(BOYLAT13)", .type = "6" },
+    .{ .name = "Port Lateral", .mark = "SY(BOYLAT23)", .type = "7" },
+    .{ .name = "Starboard Lateral", .mark = "SY(BOYLAT14)", .type = "8" },
+    .{ .name = "Isolated Danger", .type = "9" },
+    .{ .name = "Safe Water", .type = "10" },
+    .{ .name = "Special Purpose", .type = "11" },
+    .{ .name = "Wreck Marking", .type = "12" },
+};
+
+/// The S-101 type of the virtual AIS aid `f`, from the class name of the new
+/// object. Null for each other object, for a name that is not in the table,
+/// and for a lateral aid of an unknown region: a guess can give it the wrong
+/// colour. S-65 §12.14.1.1. Upper and lower case count the same, and so do
+/// spaces around the parts of the name.
+pub fn virtualAidType(f: s57.Feature) ?[]const u8 {
+    if (f.objl != OBJL_NEWOBJ or f.prim != 1) return null;
+    const class = attrTrim(f, ATTR_CLSNAM);
+    const comma = std.mem.indexOfScalar(u8, class, ',') orelse return null;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, class[0..comma], " "), "Virtual AtoN")) return null;
+    const name = std.mem.trim(u8, class[comma + 1 ..], " ");
+    const drawing = attrTrim(f, ATTR_SYMINS);
+    for (virtual_aids) |aid| {
+        if (std.ascii.eqlIgnoreCase(name, aid.name) and std.mem.indexOf(u8, drawing, aid.mark) != null) return aid.type;
+    }
+    return null;
+}
+
+/// True when the anchorage or anchor berth `f` is a mooring area for small craft
+/// (CATACH 8). S-101 has the class MooringArea for it, and no value 8 in
+/// categoryOfAnchorage. S-65 §9.2.1 and §9.2.2.
+fn isSmallCraftMooring(f: s57.Feature) bool {
+    return f.prim != 2 and isOnlyVal(attrTrim(f, s57.ATTR_CATACH), 8);
+}
+
+const OBJL_VEGATN: u16 = 155;
+const ATTR_CATVEG: u16 = 68;
+
+/// True when VEGATN `f` has mangroves (CATVEG 7) or mangrove trees (21), also
+/// beside other plants: the mangroves are the danger.
+fn isMangrove(f: s57.Feature) bool {
+    const plants = attrTrim(f, ATTR_CATVEG);
+    return hasListVal(plants, 7) or hasListVal(plants, 21);
+}
+
+/// Whether the S-57 list value `csv` is the one value `want`.
+fn isOnlyVal(csv: []const u8, want: i64) bool {
+    return std.mem.indexOfScalar(u8, csv, ',') == null and firstListVal(csv) == want;
+}
+
+/// True when CATBRG of `f` has a kind of bridge that opens: opening, swing,
+/// lifting, bascule, or draw bridge. A pontoon or transporter bridge is fixed,
+/// unless the list also has one of these (S-65 §4.8.10).
+fn isOpeningBridge(f: s57.Feature) bool {
+    const cb = attrTrim(f, s57.ATTR_CATBRG);
+    for ([_]i64{ 2, 3, 4, 5, 7 }) |k| if (hasListVal(cb, k)) return true;
+    return false;
+}
+
+/// The span class that has the clearances of BRIDGE `f`, or null when it has
+/// none. In S-101 only a span has a clearance. The clearance that the chart
+/// gives selects the class: VERCCL and VERCOP are of an opening span, and
+/// VERCLR is of a fixed span, which an opening bridge can have too.
+fn resolveSpanClass(f: s57.Feature) ?[]const u8 {
+    const moves = attrTrim(f, s57.ATTR_VERCCL).len > 0 or attrTrim(f, s57.ATTR_VERCOP).len > 0;
+    const fixed = attrTrim(f, s57.ATTR_VERCLR).len > 0;
+    if (moves and fixed) return if (isOpeningBridge(f)) "SpanOpening" else "SpanFixed";
+    if (moves) return "SpanOpening";
+    if (fixed) return "SpanFixed";
+    if (attrTrim(f, s57.ATTR_HORCLR).len == 0) return null;
+    return if (isOpeningBridge(f)) "SpanOpening" else "SpanFixed";
+}
+
+/// True when BRIDGE `f` with a span also needs its Bridge feature drawn: for the
+/// name, or for the opening symbol of a bridge whose span is fixed. Without
+/// these, S-101 has the bridge with no geometry, and the span is the drawing.
+fn needsBridgeAndSpan(f: s57.Feature, span: []const u8) bool {
+    if (attrTrim(f, s57.ATTR_OBJNAM).len > 0 or attrTrim(f, s57.ATTR_NOBJNM).len > 0) return true;
+    return isOpeningBridge(f) and std.mem.eql(u8, span, "SpanFixed");
 }
 
 /// S-57 object class -> S-101 feature class, including the attribute-dependent
@@ -553,21 +1045,33 @@ pub fn resolveClass(f: s57.Feature) ?[]const u8 {
         s57.OBJL_MORFAC => if (resolveMooringClass(f)) |code| return code,
         s57.OBJL_TSELNE, s57.OBJL_TSEZNE => if (catalogue.hasFeature("SeparationZoneOrLine")) return "SeparationZoneOrLine",
 
+        // One S-57 class, two S-101 classes: a value of the category gives the
+        // class of its own. S-101 removed the value from the first class, so
+        // the object must not stay there with no category. A primitive that the
+        // second class does not have stays in the first class: S-65 does not
+        // convert a line of foul ground, and an obstruction is the safe drawing.
+        s57.OBJL_OBSTRN => if (f.prim != 2 and isOnlyVal(attrTrim(f, s57.ATTR_CATOBS), 7)) return "FoulGround", // S-65 §6.2.2
+        s57.OBJL_LNDMRK => if (f.prim == 1 and isOnlyVal(attrTrim(f, s57.ATTR_CATLMK), 19)) return "WindTurbine", // S-65 §4.8.15
+        // A line stays vegetation: the rule Obstruction has no drawing of mangroves for it.
+        OBJL_VEGATN => if (f.prim != 2 and isMangrove(f)) return "Obstruction", // S-65 §4.7.11
+        s57.OBJL_WEDKLP => if (f.prim != 2 and isOnlyVal(attrTrim(f, s57.ATTR_CATWED), 3)) return "Seagrass", // S-65 §7.2.2
+        s57.OBJL_ACHARE, s57.OBJL_ACHBRT => if (isSmallCraftMooring(f)) return "MooringArea",
+        s57.OBJL_BOYSPP => if (isEmergencyWreckBuoy(f)) return "EmergencyWreckMarkingBuoy",
+
         // CTRPNT (control point) has no S-101 class of its own; S-65 §4.3 re-models it
         // to Landmark (its categoryOfLandmark is synthesized from CATCTR in adaptCell).
         // Without this it resolves to null and the feature is dropped entirely.
         s57.OBJL_CTRPNT => if (catalogue.hasFeature("Landmark")) return "Landmark",
-        // BRIDGE aliases three S-101 classes (Bridge/SpanFixed/SpanOpening); the
-        // catalogue's last-alias-wins map resolves objl 11 to SpanOpening, which draws
-        // EVERY bridge as an opening span (BRIDGE01 symbol) and leaves the primary
-        // Bridge structure rule dead. Route to the primary Bridge class (S-57 has no
-        // per-span object to fan out to); openingBridge is synthesized from CATBRG in
-        // adaptCell. A point bridge has no Bridge/Span primitive (Bridge.lua errors on
-        // Point), so re-model it to Landmark per S-65 §4.8.15.
+        // BRIDGE aliases three S-101 classes (Bridge/SpanFixed/SpanOpening). The
+        // clearances of a bridge are attributes of a span, so a bridge with a
+        // clearance is a span (resolveSpanClass), and adaptCell adds its Bridge
+        // feature where that draws more. A bridge with no clearance is a Bridge, with
+        // openingBridge from CATBRG. A point bridge has no Bridge/Span primitive
+        // (Bridge.lua errors on Point), so re-model it to Landmark per S-65 §4.8.10.
         s57.OBJL_BRIDGE => {
             if (f.prim == 1) {
                 if (catalogue.hasFeature("Landmark")) return "Landmark";
-            } else if (catalogue.hasFeature("Bridge")) return "Bridge";
+            } else return resolveSpanClass(f) orelse "Bridge";
         },
         // DAMCON (dam) aliases the S-101 Dam class, whose rule handles only Curve/Surface
         // and errors on a Point (Dam.lua:55). A point dam therefore has no valid Dam
@@ -587,9 +1091,14 @@ pub fn resolveClass(f: s57.Feature) ?[]const u8 {
     // classes absent from the numeric table (M_QUAL -> QualityOfBathymetricData, …).
     if (resolveCode(f.objl)) |code| return code;
     if (catalogue.acronymByObjl(f.objl)) |acr| {
-        // M_NSYS's oracle output is the navSystemBuild S-52 boundary, not its
-        // LocalDirectionOfBuoyage alias; skip until that override is ported.
-        if (std.mem.eql(u8, acr, "M_NSYS")) return null;
+        // M_NSYS is two S-101 classes. An area with ORIENT is a local direction
+        // of buoyage. An area with no ORIENT is a navigational system of marks,
+        // which S-101 does not draw: the scene has its limit for the view of the
+        // meta objects.
+        if (std.mem.eql(u8, acr, "M_NSYS")) {
+            if (f.prim != 3 or attrTrim(f, s57.ATTR_ORIENT).len == 0) return null;
+            return "LocalDirectionOfBuoyage";
+        }
         return catalogue.resolveFeature(acr);
     }
     return null;
@@ -599,13 +1108,13 @@ pub fn resolveClass(f: s57.Feature) ?[]const u8 {
 /// directionalCharacter tree LightSectored reads, from the S-57 LIGHTS attributes.
 /// One S-57 LIGHTS feature carries exactly one sector; multiple sectors at a position
 /// are separate co-located features. Port of complex.go buildLightSectors.
-fn buildLightSectors(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry), f: s57.Feature) !void {
+/// `at_position` has the sectors of the lights at the position of `f`.
+fn buildLightSectors(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry), f: s57.Feature, at_position: []const LightSector) !void {
     const sectr1 = attrTrim(f, s57.ATTR_SECTR1);
     const sectr2 = attrTrim(f, s57.ATTR_SECTR2);
     const orient = attrTrim(f, s57.ATTR_ORIENT);
-    const sectored = sectr1.len > 0 and sectr2.len > 0;
-    const directional = hasListVal(attrTrim(f, s57.ATTR_CATLIT), 1) and orient.len > 0;
-    if (!sectored and !directional) return;
+    const sector = lightSector(f);
+    if (sector == null and !isDirectional(f)) return;
 
     var sc = NodeBuilder{ .a = a };
     try sc.addSimple("lightCharacteristic", attrTrim(f, s57.ATTR_LITCHR));
@@ -619,7 +1128,7 @@ fn buildLightSectors(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry),
     try ls.addSimple("valueOfNominalRange", attrTrim(f, s57.ATTR_VALNMR));
     try ls.addSimple("lightVisibility", attrTrim(f, s57.ATTR_LITVIS));
 
-    if (sectored) {
+    if (sector) |own| {
         var sl = NodeBuilder{ .a = a };
         var one = NodeBuilder{ .a = a };
         try one.addSimple("sectorBearing", sectr1);
@@ -628,11 +1137,15 @@ fn buildLightSectors(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry),
         try sl.addChild("sectorLimitOne", one.build());
         try sl.addChild("sectorLimitTwo", two.build());
         try ls.addChild("sectorLimit", sl.build());
+        if (arcExtended(own, at_position)) try ls.addSimple("sectorArcExtension", "true");
     } else { // directional
+        // The orientation complex is mandatory. A light with no ORIENT has it
+        // with no value, and the rule then draws the question mark.
         var dc = NodeBuilder{ .a = a };
         var o = NodeBuilder{ .a = a };
         try o.addSimple("orientationValue", orient);
         try dc.addChild("orientation", o.build());
+        if (isMoire(f)) try dc.addSimple("moireEffect", "true");
         try ls.addChild("directionalCharacter", dc.build());
     }
 
@@ -656,25 +1169,76 @@ fn buildRhythmOfLight(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry)
     try appendChild(a, children, "rhythmOfLight", rol.build());
 }
 
+/// fixedDateRange from DATSTA/DATEND and periodicDateRange from PERSTA/PEREND, for a
+/// class that has the complex attribute. ProcessFixedAndPeriodicDates reads them for the
+/// dates of the object, and AddDateDependentSymbol puts SY(CHDATD01) at it. S-57 does not
+/// require the two ends, and one end is enough for the symbol, so a range has the ends
+/// that the chart gives.
+fn buildDateRanges(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry), f: s57.Feature, code: []const u8) !void {
+    const ranges = [_]struct { complex: []const u8, start: u16, end: u16 }{
+        .{ .complex = "fixedDateRange", .start = s57.ATTR_DATSTA, .end = s57.ATTR_DATEND },
+        .{ .complex = "periodicDateRange", .start = s57.ATTR_PERSTA, .end = s57.ATTR_PEREND },
+    };
+    for (ranges) |r| {
+        const start = attrTrim(f, r.start);
+        const end = attrTrim(f, r.end);
+        if (start.len == 0 and end.len == 0) continue;
+        for (catalogue.bindings(code)) |b| {
+            if (std.mem.eql(u8, b.ref, r.complex)) break;
+        } else continue;
+        var range = NodeBuilder{ .a = a };
+        try range.addSimple("dateStart", try truncatedDate(a, start));
+        try range.addSimple("dateEnd", try truncatedDate(a, end));
+        if (range.simple.items.len > 0) try appendChild(a, children, r.complex, range.build());
+    }
+}
+
+/// An S-57 date in the form of S-101 (S100_TruncatedDate), which has 8 places with a
+/// dash for each digit that is not given. S-57 writes a yearly date with 2 dashes for
+/// the year: "--0401" is "----0401", and "--04" (the whole month) is "----04--". A text
+/// that is no date gives "". So does a year alone ("2027" can also be a month and a day
+/// with no dashes).
+fn truncatedDate(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const digits = std.mem.trim(u8, raw, "- ");
+    for (digits) |c| if (!std.ascii.isDigit(c)) return "";
+    const yearly = std.mem.startsWith(u8, raw, "--");
+    const year: usize = if (yearly) 0 else 4;
+    if (digits.len != year + 2 and digits.len != year + 4) return "";
+    const month = std.fmt.parseInt(u8, digits[year..][0..2], 10) catch return "";
+    if (month < 1 or month > 12) return "";
+    if (digits.len == year + 4) {
+        const day = std.fmt.parseInt(u8, digits[year + 2 ..][0..2], 10) catch return "";
+        if (day < 1 or day > 31) return "";
+    }
+    const out = try a.alloc(u8, 8);
+    @memset(out, '-');
+    @memcpy(out[4 - year ..][0..digits.len], digits);
+    return out;
+}
+
 /// Build the S-101 `information` complex (alias INFORM) that ProcessNauticalInformation
 /// reads for the "information available" (VG 90020) / "file available" (VG 90021)
 /// indicators — and that pick reports surface. One instance per present source: INFORM
-/// -> {language, text}; TXTDSC -> {language, fileReference} (the external text file).
-/// `language` is mandatory on the complex (FC multiplicity [1,1]); NOAA text is English.
-/// National NINFOM/NTXTDS are deferred. Runs for every feature (any class can carry it).
+/// and NINFOM -> {language, text}; TXTDSC and NTXTDS -> {language, fileReference} (the
+/// external text file). `language` is mandatory on the complex (FC multiplicity [1,1]).
+/// S-57 does not record the language of the national attributes, so they get ISO 639-2
+/// "und", undetermined, as NOBJNM does. Runs for every feature (any class can carry it).
 fn buildInformation(a: std.mem.Allocator, children: *std.ArrayList(ChildEntry), f: s57.Feature) !void {
-    const inform = attrTrim(f, s57.ATTR_INFORM);
-    if (inform.len > 0) {
+    const sources = [_]struct { attr: u16, language: []const u8, part: []const u8 }{
+        .{ .attr = s57.ATTR_INFORM, .language = "eng", .part = "text" },
+        .{ .attr = s57.ATTR_NINFOM, .language = "und", .part = "text" },
+        .{ .attr = s57.ATTR_TXTDSC, .language = "eng", .part = "fileReference" },
+        .{ .attr = s57.ATTR_NTXTDS, .language = "und", .part = "fileReference" },
+    };
+    for (sources) |src| {
+        const v = attrTrim(f, src.attr);
+        if (v.len == 0) continue;
+        // The note of a virtual aid repeats its class name for old displays.
+        // S-65 §12.14.1.1 does not convert it.
+        if (src.attr == s57.ATTR_INFORM and virtualAidType(f) != null) continue;
         const subs = try a.alloc(NameVal, 2);
-        subs[0] = .{ .name = "language", .value = "eng" };
-        subs[1] = .{ .name = "text", .value = inform };
-        try appendChild(a, children, "information", .{ .simple = subs });
-    }
-    const txtdsc = attrTrim(f, s57.ATTR_TXTDSC);
-    if (txtdsc.len > 0) {
-        const subs = try a.alloc(NameVal, 2);
-        subs[0] = .{ .name = "language", .value = "eng" };
-        subs[1] = .{ .name = "fileReference", .value = txtdsc };
+        subs[0] = .{ .name = "language", .value = src.language };
+        subs[1] = .{ .name = src.part, .value = v };
         try appendChild(a, children, "information", .{ .simple = subs });
     }
 }
@@ -801,16 +1365,26 @@ pub fn languages(a: std.mem.Allocator, adapted: []const Adapted) ![]const []cons
     return out.items;
 }
 
-/// Adapt all mappable features of a cell. Allocates into `a` (use an arena).
+/// Adapt all mappable features of a cell. Allocates into `a` (use an arena). A
+/// native S-101 chart has its records already, and gives those.
 pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
+    if (cell.native_adapted) |p| return @as(*const []Adapted, @ptrCast(@alignCast(p))).*;
     var out = std.ArrayList(Adapted).empty;
-    const depth_index = DepthIndex{ .areas = try buildAreaIndex(a, cell, &.{ 42, 46 }) }; // DEPARE / DRGARE = water
+    // The charted water: DEPARE, DRGARE, and UNSARE. An unsurveyed area has no depth.
+    const depth_index = DepthIndex{ .areas = try buildAreaIndex(a, cell, &.{ 42, 46, OBJL_UNSARE }) };
     // Land areas, for the inTheWater test: a structure is "in the water" when its
-    // representative point is over a depth area AND over no LNDARE (S-65 §4.8.15).
+    // representative point is over the water AND over no LNDARE (S-65 §4.8.15).
     const land_index = DepthIndex{ .areas = try buildAreaIndex(a, cell, &.{s57.OBJL_LNDARE}) };
+    // The QUAPOS of each node that has one.
+    var node_quapos = std.AutoHashMap(u64, i32).init(a);
+    for (cell.vectors) |v| {
+        if (v.quapos == 0 or (v.rcnm != s57.RCNM_VI and v.rcnm != s57.RCNM_VC)) continue;
+        try node_quapos.put(nodeKey(v.rcnm, v.rcid), v.quapos);
+    }
     // TOPMAR features (built from the FULL feature set) fold into co-located
     // buoys/beacons below; the standalone features are then skipped.
     var topmark_index = try buildTopmarkIndex(a, cell);
+    const sector_index = try buildSectorIndex(a, cell);
     for (cell.features, 0..) |f, i| {
         // SOUNDG (objl 129) is emitted directly as a multipoint by scene
         // (bypassing portrayal), so don't portray it — it would just error on the
@@ -846,7 +1420,7 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             // malformed ScaledDecimal{Value=nil} for a 'real' attr (tonumber("")
             // == nil), which crashes the danger depth comparison. Skip it, and
             // serve the trimmed value so numeric strings parse cleanly.
-            const v = std.mem.trim(u8, at.value, " ");
+            const v = trimValue(at.value);
             if (v.len == 0) continue;
             // First match, matching s57.Feature.attr, which scene.zig reads to
             // build the label twin. S-57 types both as single valued, and
@@ -873,8 +1447,14 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             // framework then ignores (isComplex("information")).
             switch (at.code) {
                 s57.ATTR_INFORM, s57.ATTR_TXTDSC => continue,
+                // The dates feed their complexes (buildDateRanges below).
+                s57.ATTR_DATSTA, s57.ATTR_DATEND, s57.ATTR_PERSTA, s57.ATTR_PEREND => continue,
                 // NOBJNM feeds the featureName complex below, like OBJNAM.
                 s57.ATTR_NOBJNM => continue,
+                // CATDIS is a category, and S-101 has a boolean (below).
+                s57.ATTR_CATDIS => if (f.objl == s57.OBJL_DISMAR) continue,
+                // In minutes. The complex below has the degrees.
+                s57.ATTR_VALLMA => continue,
                 else => {},
             }
             if (catalogue.resolveAttrByCode(at.code)) |aname| {
@@ -883,6 +1463,8 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
                 // attribute so the adapted model never carries a value the class
                 // rejects. Precedes the value-level filters below.
                 if (isDroppedAttr(f.objl, at.code)) continue;
+                // The class has its own category, built below.
+                if (at.code == s57.ATTR_CATPRA and std.mem.eql(u8, code, "OffshoreProductionArea")) continue;
                 // S-65 Annex B value-level conversion: some raw S-57 values are
                 // invalid in S-101 and must be dropped or remapped before the rule
                 // reads them. First the global value remaps (TECSOU/QUASOU), then the
@@ -935,11 +1517,14 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             // RDOSTA drops ORIENT), so don't synthesize their complex either.
             if (isDroppedAttr(f.objl, m.code)) continue;
             const raw = f.attr(m.code) orelse continue;
-            const v = std.mem.trim(u8, raw, " ");
+            const v = trimValue(raw);
             if (v.len == 0) continue;
             const subs = try a.alloc(NameVal, 1);
             subs[0] = .{ .name = m.sub, .value = v };
-            try appendChild(a, &children, m.complex, .{ .simple = subs });
+            // GATCON has VERCLR and no VERCOP. Gate has verticalClearanceOpen
+            // only, so the height is of the open passage, as HORCLR is below.
+            const open_gate = m.code == s57.ATTR_VERCLR and std.mem.eql(u8, code, "Gate");
+            try appendChild(a, &children, if (open_gate) "verticalClearanceOpen" else m.complex, .{ .simple = subs });
         }
         // Gate's HORCLR is a movable gate's clearance-when-open: its S-101 FeatureCatalogue
         // binding permits horizontalClearanceOpen only (Canal/DockArea/Span… bind …Fixed,
@@ -954,15 +1539,23 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
                 try appendChild(a, &children, "horizontalClearanceOpen", .{ .simple = subs });
             }
         }
-        // SpanOpening (opening bridges) indexes feature.verticalClearanceClosed
-        // unconditionally (a draft-rule bug), so guarantee the complex exists —
-        // empty when the bridge carries no VERCCL — and the rule reads a nil value
-        // instead of crashing on a nil complex.
-        if (std.mem.eql(u8, code, "SpanOpening")) {
-            const vc = f.attr(s57.ATTR_VERCCL);
-            const present = vc != null and std.mem.trim(u8, vc.?, " ").len > 0;
-            if (!present) try appendChild(a, &children, "verticalClearanceClosed", .{});
-        }
+        // TidalStreamFloodEbb reads the maximum of the speed with no test that there is
+        // a speed. An empty one gives the arrow with no text.
+        if (std.mem.eql(u8, code, "TidalStreamFloodEbb") and attrTrim(f, s57.ATTR_CURVEL).len == 0)
+            try appendChild(a, &children, "speed", .{});
+        // The span rules index feature.verticalClearanceFixed / …Closed
+        // unconditionally, so guarantee that the complex exists: empty when the
+        // bridge has no such clearance, and the rule reads a nil value instead of
+        // crashing on a nil complex.
+        const span_fixed = std.mem.eql(u8, code, "SpanFixed");
+        const span_opening = std.mem.eql(u8, code, "SpanOpening");
+        if (span_fixed and attrTrim(f, s57.ATTR_VERCLR).len == 0)
+            try appendChild(a, &children, "verticalClearanceFixed", .{});
+        // An opening span with no VERCOP gets no height when open. S-65 §4.8.10 gives
+        // it an unlimited height, but a VERCOP with no value is an unknown height,
+        // and the parser reads both as absent.
+        if (span_opening and attrTrim(f, s57.ATTR_VERCCL).len == 0)
+            try appendChild(a, &children, "verticalClearanceClosed", .{});
 
         // SeabedArea reads feature.surfaceCharacteristics[i].natureOfSurface; split
         // the S-57 NATSUR list into per-value complex instances (off-list values drop).
@@ -978,15 +1571,52 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             if (cm.len > 0) try attrs.append(a, .{ .name = "categoryOfDolphin", .value = cm });
         }
 
+        // Two kinds of MORFAC are a category of another class (S-65 §4.6.7.1). A chain
+        // is a junction cable (9), which draws as a cable in the category Other. S-52
+        // draws it in the category Standard, as the rule draws a mooring cable (6). The
+        // owner decided for S-65.
+        if (f.objl == s57.OBJL_MORFAC) {
+            if (std.mem.eql(u8, code, "ShorelineConstruction")) try attrs.append(a, .{ .name = "categoryOfShorelineConstruction", .value = "23" });
+            if (std.mem.eql(u8, code, "CableSubmarine")) try attrs.append(a, .{ .name = "categoryOfCable", .value = "9" });
+        }
+        // Mangroves are an obstruction of the category 23 (S-65 §4.7.11).
+        if (f.objl == OBJL_VEGATN and std.mem.eql(u8, code, "Obstruction"))
+            try attrs.append(a, .{ .name = "categoryOfObstruction", .value = "23" });
+
+        // CATPRA is the alias of two S-101 attributes with their own lists. The
+        // generic loop gives categoryOfProductionArea, which only an area on land
+        // has. At sea, 9 (wind farm) is 1 and 8 (tank farm) is 4. The other values
+        // of CATPRA are for land and have no value at sea.
+        if (std.mem.eql(u8, code, "OffshoreProductionArea")) {
+            const category: ?[]const u8 = switch (firstListVal(attrTrim(f, s57.ATTR_CATPRA))) {
+                9 => "1",
+                8 => "4",
+                else => null,
+            };
+            if (category) |c| try attrs.append(a, .{ .name = "categoryOfOffshoreProductionArea", .value = c });
+        }
+
+        if (virtualAidType(f)) |t| try attrs.append(a, .{ .name = "virtualAISAidToNavigationType", .value = t });
+
+        // MooringArea from CATACH 8 is the category "small craft" of S-101.
+        if (std.mem.eql(u8, code, "MooringArea"))
+            try attrs.append(a, .{ .name = "categoryOfMooringArea", .value = "1" });
+
+        // distanceMarkVisible (S-65 §4.4): CATDIS 1 is a distance mark that is not
+        // physically installed, and so is a mark with no CATDIS. Each other value
+        // is a mark that a mariner can see.
+        if (f.objl == s57.OBJL_DISMAR) {
+            const cd = firstListVal(attrTrim(f, s57.ATTR_CATDIS));
+            try attrs.append(a, .{ .name = "distanceMarkVisible", .value = if (cd > 1) "true" else "false" });
+        }
+
         // Bridge.lua branches on feature.openingBridge to add the opening-bridge symbol
-        // (BRIDGE01). It has no S-57 alias (a producer boolean), so derive it from CATBRG
-        // per S-52 (Bridge.lua:55): categories 2..8 (opening / swing / lifting / bascule /
-        // pontoon / draw / transporter) are opening; 1 (fixed) is not. S-57 BRIDGE carries
-        // a single CATBRG. (categoryOfOpeningBridge, which aliases CATBRG, flows through the
-        // generic loop + filterPermitted [3,4,5,7] for a valid model, but no rule reads it.)
-        if (std.mem.eql(u8, code, "Bridge")) {
-            const cb = firstListVal(attrTrim(f, s57.ATTR_CATBRG));
-            if (cb >= 2 and cb <= 8) try attrs.append(a, .{ .name = "openingBridge", .value = "true" });
+        // (BRIDGE01). It has no S-57 alias (a producer boolean), so derive it from
+        // CATBRG (S-65 §4.8.10). A bridge with an opening span is an opening bridge.
+        // (categoryOfOpeningBridge, which aliases CATBRG, flows through the generic
+        // loop + filterPermitted [3,4,5,7] for a valid model, but no rule reads it.)
+        if (std.mem.eql(u8, code, "Bridge") or span_fixed or span_opening) {
+            if (span_opening or isOpeningBridge(f)) try attrs.append(a, .{ .name = "openingBridge", .value = "true" });
         }
 
         // CTRPNT -> Landmark reads feature.categoryOfLandmark to pick its symbol. That
@@ -1005,23 +1635,20 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             if (mapped) |m| try attrs.append(a, .{ .name = "categoryOfLandmark", .value = m });
         }
 
-        // LocalMagneticAnomaly reads feature.valueOfLocalMagneticAnomaly[1].magneticAnomalyValue
-        // to place the "(N°)" deviation label. S-57 VALLMA maps 1:1 to magneticAnomalyValue
-        // (same real degrees; FC alias), so wrap it as a single-instance complex. The
-        // optional referenceDirection (E/W) has no S-57 source and stays absent — the rule
-        // then formats the bare "(%.0f°)" branch.
+        // LocalMagneticAnomaly writes valueOfLocalMagneticAnomaly[1].magneticAnomalyValue
+        // beside its symbol. S-57 has no direction (east or west) for it, so
+        // referenceDirection stays absent and the rule writes the bare "(N°)". A
+        // value that is unknown is there with no value: the rule then writes "Local
+        // Magnetic Anomaly", and it stops when the attribute is absent.
         if (std.mem.eql(u8, code, "LocalMagneticAnomaly")) {
-            const vlma = attrTrim(f, s57.ATTR_VALLMA);
-            if (vlma.len > 0) {
-                const subs = try a.alloc(NameVal, 1);
-                subs[0] = .{ .name = "magneticAnomalyValue", .value = vlma };
-                try appendChild(a, &children, "valueOfLocalMagneticAnomaly", .{ .simple = subs });
-            }
+            const subs = try a.alloc(NameVal, 1);
+            subs[0] = .{ .name = "magneticAnomalyValue", .value = try anomalyDegrees(a, attrTrim(f, s57.ATTR_VALLMA)) };
+            try appendChild(a, &children, "valueOfLocalMagneticAnomaly", .{ .simple = subs });
         }
 
-        // inTheWater (S-65 §4.8.15): a structure over a depth area and over no land
-        // area is a navigational hazard, not a land feature. No S-57 source exists —
-        // it's a producer spatial computation — so derive it from the water/land
+        // inTheWater (S-65 §4.8.15): a structure over a depth area, a dredged area, or
+        // an unsurveyed area, and over no land area, is a navigational hazard, not a
+        // land feature. S-57 has no source for it, so derive it from the water/land
         // indices. Emit true only when confidently in the water; otherwise leave the
         // attribute absent (the rule's land-plane default). Never emit false: a false
         // value would still be a positive assertion the ENC did not make.
@@ -1054,9 +1681,14 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
         // buildRhythmOfLight). Gated on the S-57 LIGHTS object class (OBJL 75).
         // information complex (INFORM/TXTDSC) — nautical-info indicators + pick text.
         try buildInformation(a, &children, f);
+        try buildDateRanges(a, &children, f, code);
 
-        if (f.objl == 75) {
-            try buildLightSectors(a, &children, f);
+        if (f.objl == s57.OBJL_LIGHTS) {
+            const at_position: []const LightSector = if (cell.pointGeometry(f)) |pt|
+                if (sector_index.get(try pointLocKey(a, pt))) |l| l.items else &.{}
+            else
+                &.{};
+            try buildLightSectors(a, &children, f, at_position);
             try buildRhythmOfLight(a, &children, f);
             // majorLight: LightAllAround draws the range ring (ArcByRadius 0,0,26,0,360 —
             // a full circle stroked black + the light colour) ONLY when feature.majorLight
@@ -1070,22 +1702,23 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
             if (valnmr >= 10.0) try attrs.append(a, .{ .name = "majorLight", .value = "true" });
         }
 
-        // Derived depth attributes for under/awash dangers (S-52 DEPVAL): supply
-        // defaultClearanceDepth ALWAYS (else the rule errors on a nil depth) and
-        // surroundingDepth ONLY when the danger sits in a depth area (its absence
-        // keeps UDWHAZ05's conservative "unknown surrounding => dangerous" branch).
+        // Derived depth attributes of a danger: defaultClearanceDepth ALWAYS (else the
+        // rule errors on a nil depth) and surroundingDepth ONLY when the danger lies on
+        // a depth area (its absence keeps UDWHAZ05's conservative "unknown surrounding
+        // => dangerous" branch). The rules read VALSOU before defaultClearanceDepth.
+        //
+        // The danger can lie on more than one depth area. Its own depth then comes from
+        // the shoalest one (S-101 DCEG 30.1). The deepest one is surroundingDepth (30.4):
+        // one area from the safety contour on makes it a danger in safe water (S-52
+        // PresLib 13.2.19), for each safety contour that the mariner sets.
         if (isDangerCode(code)) {
-            var clearance: f64 = 0;
-            if (representativePoint(a, cell, f)) |pt| {
-                if (depth_index.shoalestDrval1(pt.lon(), pt.lat())) |d| {
-                    clearance = d;
-                    try attrs.append(a, .{ .name = "surroundingDepth", .value = try fmtFloat(a, d) });
-                }
-            }
-            try attrs.append(a, .{ .name = "defaultClearanceDepth", .value = try fmtFloat(a, clearance) });
+            const depths = try depth_index.below(a, cell, f);
+            if (depths.deepest) |d| try attrs.append(a, .{ .name = "surroundingDepth", .value = try fmtFloat(a, d) });
+            try attrs.append(a, .{ .name = "defaultClearanceDepth", .value = try fmtFloat(a, defaultClearanceDepth(code, f, depths.shoalest)) });
         }
 
-        // Low-accuracy geometry (QUAPOS): expose the per-feature aggregate as the
+        // Low-accuracy geometry (QUAPOS): the value of the node of a point, else the
+        // aggregate of the edges. Expose it as the
         // S-101 qualityOfHorizontalMeasurement, remapped per S-65 §2.2.3 (the raw
         // S-57 QUAPOS enumerate is not a valid S-101 value — s65RemapQuapos drops
         // 1/2/10 and collapses 3/6/7/8/9/11 to 4). The approximate-position dashed
@@ -1093,7 +1726,8 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
         // which reads the raw aggregate directly (scene cell.featureQuapos), so it
         // is unaffected by this remap. The per-class permitted list still applies —
         // Quality of Survey allows only 4 (§2.2.3.2), so a doubtful-position 5 drops.
-        if (s65RemapQuapos(cell.featureQuapos(f))) |m| {
+        const quapos = if (f.prim == 1) nodeQuapos(cell, &node_quapos, f) else cell.featureQuapos(f);
+        if (s65RemapQuapos(quapos)) |m| {
             const qv = try std.fmt.allocPrint(a, "{d}", .{m});
             const pv = try filterPermitted(a, code, "qualityOfHorizontalMeasurement", qv);
             if (pv.len > 0) try attrs.append(a, .{ .name = "qualityOfHorizontalMeasurement", .value = pv });
@@ -1111,6 +1745,11 @@ pub fn adaptCell(a: std.mem.Allocator, cell: *const s57.Cell) ![]Adapted {
                 points = arr;
             }
         }
+
+        // The Bridge feature of a span goes first, so that the span, which has the
+        // clearances, is the class of the feature for a reader of one class.
+        if ((span_fixed or span_opening) and needsBridgeAndSpan(f, code))
+            try out.append(a, .{ .feature_index = i, .code = "Bridge", .primitive = prim, .root = .{ .simple = attrs.items, .children = children.items }, .points = points });
 
         try out.append(a, .{ .feature_index = i, .code = code, .primitive = prim, .root = .{ .simple = attrs.items, .children = children.items }, .points = points });
     }
@@ -1467,13 +2106,13 @@ test "MORFAC CATMOR=2 routes to Dolphin carrying categoryOfDolphin=2" {
     try std.testing.expectEqualStrings("2", adapted[0].root.resolve("").?.simpleValue("categoryOfDolphin").?);
 }
 
-test "VALLMA synthesizes valueOfLocalMagneticAnomaly[1].magneticAnomalyValue" {
+test "the minutes of VALLMA are degrees in valueOfLocalMagneticAnomaly" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const node_ref = [_]s57.SpatialRef{.{ .name = .{ .rcnm = s57.RCNM_VI, .rcid = 1 }, .ornt = 255 }};
-    const attrs = [_]s57.Attr{.{ .code = s57.ATTR_VALLMA, .value = "7" }};
+    const attrs = [_]s57.Attr{.{ .code = s57.ATTR_VALLMA, .value = "100" }};
     const feats = [_]s57.Feature{
         .{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = 78, .refs = &node_ref, .attrs = &attrs }, // LOCMAG
     };
@@ -1494,7 +2133,57 @@ test "VALLMA synthesizes valueOfLocalMagneticAnomaly[1].magneticAnomalyValue" {
     try std.testing.expectEqualStrings("LocalMagneticAnomaly", adapted[0].code);
     const root = &adapted[0].root;
     try std.testing.expectEqual(@as(usize, 1), root.childCount("valueOfLocalMagneticAnomaly"));
-    try std.testing.expectEqualStrings("7", root.resolve("valueOfLocalMagneticAnomaly:1").?.simpleValue("magneticAnomalyValue").?);
+    try std.testing.expectEqualStrings("1.6667", root.resolve("valueOfLocalMagneticAnomaly:1").?.simpleValue("magneticAnomalyValue").?);
+    // The minutes are not in the model under the name of the degrees.
+    try std.testing.expectEqual(@as(?[]const u8, null), root.simpleValue("magneticAnomalyValue"));
+}
+
+test "a virtual AIS aid has the type of its class name, and not its note" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { name: []const u8, drawing: []const u8 = "", type: ?[]const u8 }{
+        .{ .name = "Virtual AtoN, North Cardinal", .type = "1" },
+        .{ .name = "Virtual AtoN, East Cardinal", .type = "2" },
+        .{ .name = "Virtual AtoN, South Cardinal", .type = "3" },
+        .{ .name = "Virtual AtoN, West Cardinal", .type = "4" },
+        .{ .name = "Virtual AtoN, Port Lateral", .drawing = "SY(BRTHNO01);SY(BOYLAT24)", .type = "5" },
+        .{ .name = "Virtual AtoN, Starboard Lateral", .drawing = "SY(BRTHNO01);SY(BOYLAT13)", .type = "6" },
+        .{ .name = "Virtual AtoN, Port Lateral", .drawing = "SY(BRTHNO01);SY(BOYLAT23)", .type = "7" },
+        .{ .name = "Virtual AtoN, Starboard Lateral", .drawing = "SY(BRTHNO01);SY(BOYLAT14)", .type = "8" },
+        .{ .name = "Virtual AtoN, Port Lateral", .type = null },
+        .{ .name = "Virtual AtoN, Starboard Lateral", .drawing = "SY(BRTHNO01)", .type = null },
+        .{ .name = "Virtual AtoN, Isolated Danger", .type = "9" },
+        .{ .name = "Virtual AtoN, Safe Water", .type = "10" },
+        .{ .name = "Virtual AtoN, Special Purpose", .type = "11" },
+        .{ .name = "Virtual AtoN, Wreck Marking", .type = "12" },
+        .{ .name = " virtual aton,WRECK MARKING ", .type = "12" },
+        .{ .name = "Virtual AtoN, Lighthouse", .type = null },
+        .{ .name = "North Cardinal", .type = null },
+        .{ .name = "", .type = null },
+    };
+    const node_ref = [_]s57.SpatialRef{.{ .name = .{ .rcnm = s57.RCNM_VI, .rcid = 1 }, .ornt = 255 }};
+    for (cases) |c| {
+        const attrs = [_]s57.Attr{ .{ .code = ATTR_CLSNAM, .value = c.name }, .{ .code = ATTR_SYMINS, .value = c.drawing }, .{ .code = s57.ATTR_INFORM, .value = "A note" } };
+        const feats = [_]s57.Feature{.{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = OBJL_NEWOBJ, .refs = &node_ref, .attrs = &attrs }};
+        var cell = s57.Cell{
+            .params = .{},
+            .vectors = &.{},
+            .features = &feats,
+            .nodes = std.AutoHashMap(u64, s57.LonLat).init(a),
+            .edges = std.AutoHashMap(u32, usize).init(a),
+            .sounding_vecs = std.AutoHashMap(u64, usize).init(a),
+            .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        };
+        defer cell.arena.deinit();
+        try cell.nodes.put((@as(u64, s57.RCNM_VI) << 32) | 1, s57.LonLat.init(-76.5, 39.0));
+        const adapted = try adaptCell(a, &cell);
+        try std.testing.expectEqual(@as(usize, 1), adapted.len);
+        try std.testing.expectEqualStrings("VirtualAISAidToNavigation", adapted[0].code);
+        const got = adapted[0].root.simpleValue("virtualAISAidToNavigationType");
+        if (c.type) |want| try std.testing.expectEqualStrings(want, got orelse return error.NoType) else try std.testing.expectEqual(null, got);
+        try std.testing.expectEqual(@as(usize, if (c.type == null) 1 else 0), adapted[0].root.childCount("information"));
+    }
 }
 
 test "CTRPNT routes to Landmark with categoryOfLandmark synthesized from CATCTR (S-65 §4.3)" {
@@ -1591,7 +2280,7 @@ test "BRIDGE re-models: line -> Bridge (openingBridge from CATBRG), point -> Lan
 
     const adapted = try adaptCell(a, &cell);
     try std.testing.expectEqual(@as(usize, 3), adapted.len);
-    // CATBRG=2 (opening): Bridge with openingBridge=true (drives the BRIDGE01 symbol).
+    // CATBRG=2 (opening), no clearance: Bridge with openingBridge=true (drives the BRIDGE01 symbol).
     try std.testing.expectEqualStrings("Bridge", adapted[0].code);
     try std.testing.expectEqualStrings("true", adapted[0].root.resolve("").?.simpleValue("openingBridge").?);
     // CATBRG=1 (fixed): Bridge, no openingBridge (drawn as a plain fixed bridge).
@@ -1864,37 +2553,196 @@ test "sectored LIGHTS adapts to LightSectored + nested sectorCharacteristics tre
     try std.testing.expectEqualStrings("6", rol.simpleValue("signalPeriod").?);
 }
 
-test "DepthIndex shoalest DRVAL1 lookup" {
+test "the depths below a danger come from each depth area that it lies on" {
     const t = std.testing;
-    // Area A is a 10x10 box (DRVAL1 10); area B a 2..8 box inside it (DRVAL1 3).
-    var ring_a = [_]s57.LonLat{
-        s57.LonLat.init(0, 0),   s57.LonLat.init(10, 0),
-        s57.LonLat.init(10, 10), s57.LonLat.init(0, 10),
+    const wreck = 159;
+    const depare = 42;
+    const d5 = [_]s57.Attr{.{ .code = s57.ATTR_DRVAL1, .value = "5" }};
+    const d10 = [_]s57.Attr{.{ .code = s57.ATTR_DRVAL1, .value = "10" }};
+    const Case = struct {
+        /// The west and the south side, and the size (0: a point).
+        danger: [3]f64,
+        around: ?[]const u8, // surroundingDepth: the deepest
+        own: []const u8, // defaultClearanceDepth: the shoalest, or the fail-safe value
+        valsou: []const u8 = "",
     };
-    var ring_b = [_]s57.LonLat{
-        s57.LonLat.init(2, 2), s57.LonLat.init(8, 2),
-        s57.LonLat.init(8, 8), s57.LonLat.init(2, 8),
+    // Water from 5 m in x 0 to 10, from 10 m in x 10 to 20, and from 5 m in x 20 to 30.
+    // An unsurveyed area is in x 30 to 40.
+    const cases = [_]Case{
+        .{ .danger = .{ 4, 4, 0 }, .around = "5", .own = "5" },
+        .{ .danger = .{ 14, 4, 0 }, .around = "10", .own = "10" },
+        // A point on the line between two areas.
+        .{ .danger = .{ 10, 4, 0 }, .around = "10", .own = "5" },
+        .{ .danger = .{ 20, 4, 0 }, .around = "10", .own = "5" },
+        // An area in one of the two waters, or against the line between them.
+        .{ .danger = .{ 4, 4, 2 }, .around = "5", .own = "5" },
+        .{ .danger = .{ 14, 4, 2 }, .around = "10", .own = "10" },
+        .{ .danger = .{ 8, 4, 2 }, .around = "5", .own = "5" },
+        .{ .danger = .{ 10, 4, 2 }, .around = "10", .own = "10" },
+        // An area across the line, with its larger part in the shallow water.
+        .{ .danger = .{ 7, 4, 4 }, .around = "10", .own = "5" },
+        .{ .danger = .{ 19, 4, 4 }, .around = "10", .own = "5" },
+        // An area that is a depth area, and one that covers a depth area.
+        .{ .danger = .{ 10, 0, 10 }, .around = "10", .own = "10" },
+        .{ .danger = .{ 9, -1, 12 }, .around = "10", .own = "5" },
+        // An area that is partly in water with no survey.
+        .{ .danger = .{ 29, 4, 2 }, .around = null, .own = "-15" },
+        .{ .danger = .{ 34, 4, 2 }, .around = null, .own = "-15" },
+        // The same with a known depth: the part with a survey decides, if there is one.
+        .{ .danger = .{ 29, 4, 2 }, .around = "5", .own = "5", .valsou = "4" },
+        .{ .danger = .{ 34, 4, 2 }, .around = null, .own = "-15", .valsou = "4" },
+        // A danger in no charted water.
+        .{ .danger = .{ 50, 4, 2 }, .around = null, .own = "-15" },
     };
-    var parts_a = [_][]s57.LonLat{ring_a[0..]};
-    var parts_b = [_][]s57.LonLat{ring_b[0..]};
-    const areas = [_]DepthArea{
-        .{ .drval1 = 10, .has_drval1 = true, .rings = parts_a[0..], .min_lon = 0, .min_lat = 0, .max_lon = 10, .max_lat = 10 },
-        .{ .drval1 = 3, .has_drval1 = true, .rings = parts_b[0..], .min_lon = 2, .min_lat = 2, .max_lon = 8, .max_lat = 8 },
-    };
-    const idx = DepthIndex{ .areas = &areas };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cell = try squaresCell(a, &.{
+            .{ .objl = wreck, .x = c.danger[0], .y = c.danger[1], .size = c.danger[2], .attrs = &.{
+                .{ .code = s57.ATTR_CATWRK, .value = "2" },
+                .{ .code = s57.ATTR_WATLEV, .value = "3" },
+                .{ .code = s57.ATTR_EXPSOU, .value = "1" },
+                .{ .code = s57.ATTR_VALSOU, .value = c.valsou },
+            } },
+            .{ .objl = depare, .x = 0, .y = 0, .size = 10, .attrs = &d5 },
+            .{ .objl = depare, .x = 10, .y = 0, .size = 10, .attrs = &d10 },
+            .{ .objl = depare, .x = 20, .y = 0, .size = 10, .attrs = &d5 },
+            .{ .objl = 154, .x = 30, .y = 0, .size = 10 },
+        });
+        const root = (try adaptCell(a, &cell))[0].root.resolve("").?;
+        const around = root.simpleValue("surroundingDepth");
+        if (c.around) |d| try t.expectEqualStrings(d, around.?) else try t.expect(around == null);
+        try t.expectEqualStrings(c.own, root.simpleValue("defaultClearanceDepth").?);
+    }
+}
 
-    // (5,5) is inside BOTH areas -> shoalest (smallest) DRVAL1 = 3.
-    try t.expectEqual(@as(f64, 3), idx.shoalestDrval1(5, 5).?);
-    // (1,1) is inside only the larger area A (DRVAL1 10).
-    try t.expectEqual(@as(f64, 10), idx.shoalestDrval1(1, 1).?);
-    // (20,20) is outside every area -> no containing depth area (depth unknown).
-    try t.expect(idx.shoalestDrval1(20, 20) == null);
-    // An area without a known DRVAL1 doesn't satisfy the lookup.
-    const no_drval = [_]DepthArea{
-        .{ .drval1 = 0, .has_drval1 = false, .rings = parts_a[0..], .min_lon = 0, .min_lat = 0, .max_lon = 10, .max_lat = 10 },
+test "a line danger lies on the water that it goes through or along" {
+    const t = std.testing;
+    var ring = [_]s57.LonLat{ s57.LonLat.init(0, 0), s57.LonLat.init(10, 0), s57.LonLat.init(10, 10), s57.LonLat.init(0, 10), s57.LonLat.init(0, 0) };
+    var rings = [_][]s57.LonLat{&ring};
+    const area = DepthArea{ .drval1 = 5, .has_drval1 = true, .rings = &rings, .min_lon = 0, .min_lat = 0, .max_lon = 10, .max_lat = 10 };
+    const Case = struct { line: [3][2]f64, on: bool };
+    for ([_]Case{
+        .{ .line = .{ .{ 2, 2 }, .{ 4, 4 }, .{ 6, 2 } }, .on = true },
+        // Both ends are outside, and the middle goes through.
+        .{ .line = .{ .{ -5, 5 }, .{ -4, 5 }, .{ 15, 6 } }, .on = true },
+        .{ .line = .{ .{ -5, 5 }, .{ -3, 6 }, .{ -1, 5 } }, .on = false },
+        // Along the boundary, and beside the bounds of the area.
+        .{ .line = .{ .{ 10, -5 }, .{ 10, 5 }, .{ 10, 15 } }, .on = true },
+        .{ .line = .{ .{ 9, -5 }, .{ 12, -1 }, .{ 15, 5 } }, .on = false },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var line: [3]s57.LonLat = undefined;
+        for (c.line, &line) |p, *q| q.* = s57.LonLat.init(p[0], p[1]);
+        var parts = [_][]s57.LonLat{&line};
+        try t.expectEqual(c.on, try liesOn(t.allocator, .{ .line = &parts }, area));
+    }
+}
+
+test "a danger with no sounding has the clearance depth of its attributes" {
+    const t = std.testing;
+    const Case = struct {
+        objl: u16, // 159 WRECKS, 86 OBSTRN, 153 UWTROC
+        cat: []const u8 = "", // CATWRK or CATOBS
+        watlev: []const u8 = "",
+        expsou: []const u8 = "",
+        /// DRVAL1 of the depth area below the danger. Null: the area has none.
+        drval1: ?[]const u8 = "30",
+        want: []const u8,
     };
-    const idx2 = DepthIndex{ .areas = &no_drval };
-    try t.expect(idx2.shoalestDrval1(5, 5) == null);
+    const cases = [_]Case{
+        // The depth area gives the depth only with WATLEV 3 and EXPSOU 1 or 3.
+        .{ .objl = 159, .cat = "2", .watlev = "3", .expsou = "1", .want = "30" },
+        .{ .objl = 159, .cat = "1", .watlev = "3", .expsou = "3", .want = "30" },
+        .{ .objl = 86, .watlev = "3", .expsou = "1", .want = "30" },
+        .{ .objl = 153, .watlev = "3", .expsou = "3", .want = "30" },
+        .{ .objl = 159, .cat = "2", .watlev = "3", .expsou = "2", .want = "-15" },
+        .{ .objl = 159, .cat = "2", .watlev = "5", .expsou = "1", .want = "-15" },
+        .{ .objl = 159, .cat = "2", .watlev = "3", .expsou = "1", .drval1 = null, .want = "-15" },
+        .{ .objl = 86, .watlev = "3", .expsou = "2", .want = "0.1" },
+        .{ .objl = 153, .watlev = "3", .expsou = "1", .drval1 = null, .want = "0.1" },
+        // A wreck that is dangerous, or that shows its masts or its hull.
+        .{ .objl = 159, .cat = "2", .watlev = "3", .want = "-15" },
+        .{ .objl = 159, .cat = "2", .want = "-15" },
+        .{ .objl = 159, .cat = "4", .watlev = "2", .want = "-15" },
+        .{ .objl = 159, .cat = "5", .watlev = "2", .want = "-15" },
+        // A non-dangerous wreck: 20.1 m, or 66 m above the seabed in deep water.
+        .{ .objl = 159, .cat = "1", .watlev = "3", .want = "20.1" },
+        .{ .objl = 159, .cat = "1", .watlev = "3", .drval1 = "5", .want = "20.1" },
+        .{ .objl = 159, .cat = "1", .watlev = "3", .drval1 = "100.3", .want = "34.3" },
+        .{ .objl = 159, .cat = "1", .watlev = "3", .drval1 = null, .want = "20.1" },
+        // A wreck with no category.
+        .{ .objl = 159, .watlev = "3", .want = "0" },
+        .{ .objl = 159, .watlev = "5", .want = "0" },
+        .{ .objl = 159, .watlev = "4", .want = "-15" },
+        .{ .objl = 159, .want = "-15" },
+        // Obstructions and rocks.
+        .{ .objl = 86, .cat = "6", .want = "0.1" },
+        .{ .objl = 86, .watlev = "3", .want = "0.1" },
+        .{ .objl = 86, .watlev = "5", .want = "0" },
+        .{ .objl = 86, .watlev = "4", .want = "-15" },
+        .{ .objl = 86, .want = "-15" },
+        .{ .objl = 153, .watlev = "3", .want = "0.1" },
+        .{ .objl = 153, .watlev = "5", .want = "0" },
+        .{ .objl = 153, .watlev = "4", .want = "-15" },
+        .{ .objl = 153, .want = "-15" },
+    };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        // A triangle A(0,0) B(10,0) C(5,10) is the depth area. The danger is at (5,3).
+        var nodes = std.AutoHashMap(u64, s57.LonLat).init(a);
+        try nodes.put((@as(u64, s57.RCNM_VC) << 32) | 1, s57.LonLat.init(0, 0));
+        try nodes.put((@as(u64, s57.RCNM_VC) << 32) | 2, s57.LonLat.init(10, 0));
+        try nodes.put((@as(u64, s57.RCNM_VC) << 32) | 3, s57.LonLat.init(5, 10));
+        try nodes.put((@as(u64, s57.RCNM_VI) << 32) | 100, s57.LonLat.init(5, 3));
+        var vecs = [_]s57.VectorRecord{
+            .{ .rcnm = s57.RCNM_VE, .rcid = 10, .points = &.{}, .soundings = &.{}, .begin_node = 1, .end_node = 2 },
+            .{ .rcnm = s57.RCNM_VE, .rcid = 11, .points = &.{}, .soundings = &.{}, .begin_node = 2, .end_node = 3 },
+            .{ .rcnm = s57.RCNM_VE, .rcid = 12, .points = &.{}, .soundings = &.{}, .begin_node = 3, .end_node = 1 },
+        };
+        var edges = std.AutoHashMap(u32, usize).init(a);
+        for ([_]u32{ 10, 11, 12 }, 0..) |id, i| try edges.put(id, i);
+        const area_refs = [_]s57.SpatialRef{
+            .{ .name = .{ .rcnm = s57.RCNM_VE, .rcid = 10 }, .ornt = 1 },
+            .{ .name = .{ .rcnm = s57.RCNM_VE, .rcid = 11 }, .ornt = 1 },
+            .{ .name = .{ .rcnm = s57.RCNM_VE, .rcid = 12 }, .ornt = 1 },
+        };
+        const danger_refs = [_]s57.SpatialRef{.{ .name = .{ .rcnm = s57.RCNM_VI, .rcid = 100 }, .ornt = 255 }};
+
+        const area_attrs = [_]s57.Attr{.{ .code = s57.ATTR_DRVAL1, .value = c.drval1 orelse "" }};
+        var danger_attrs = std.ArrayList(s57.Attr).empty;
+        const cat_code: u16 = if (c.objl == 159) s57.ATTR_CATWRK else s57.ATTR_CATOBS;
+        if (c.cat.len > 0) try danger_attrs.append(a, .{ .code = cat_code, .value = c.cat });
+        if (c.watlev.len > 0) try danger_attrs.append(a, .{ .code = s57.ATTR_WATLEV, .value = c.watlev });
+        if (c.expsou.len > 0) try danger_attrs.append(a, .{ .code = s57.ATTR_EXPSOU, .value = c.expsou });
+        const feats = [_]s57.Feature{
+            .{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = c.objl, .refs = &danger_refs, .attrs = danger_attrs.items },
+            .{ .rcnm = 100, .rcid = 2, .prim = 3, .objl = 42, .refs = &area_refs, .attrs = &area_attrs }, // DEPARE
+        };
+        var cell = s57.Cell{
+            .params = .{},
+            .vectors = &vecs,
+            .features = &feats,
+            .nodes = nodes,
+            .edges = edges,
+            .sounding_vecs = std.AutoHashMap(u64, usize).init(a),
+            .arena = std.heap.ArenaAllocator.init(t.allocator),
+        };
+        defer cell.arena.deinit();
+
+        const adapted = try adaptCell(a, &cell);
+        const root = adapted[0].root.resolve("").?;
+        try t.expectEqualStrings(c.want, root.simpleValue("defaultClearanceDepth").?);
+        // The depth of the water around the danger does not depend on the danger.
+        const around = root.simpleValue("surroundingDepth");
+        if (c.drval1) |d| try t.expectEqualStrings(d, around.?) else try t.expect(around == null);
+    }
 }
 
 test "inTheWater predicate: containsPoint over water and land indices" {
@@ -1922,6 +2770,82 @@ test "inTheWater predicate: containsPoint over water and land indices" {
     try t.expect(!(water.containsPoint(5, 5) and !land.containsPoint(5, 5)));
     // (20,20): no water coverage -> not in the water (attribute stays absent).
     try t.expect(!water.containsPoint(20, 20));
+}
+
+/// A feature of `squaresCell`: a square with the corner (x, y) and the side `size`, or a
+/// point when `size` is 0.
+const TestShape = struct { objl: u16, x: f64, y: f64, size: f64 = 0, attrs: []const s57.Attr = &.{} };
+
+fn squaresCell(a: std.mem.Allocator, shapes: []const TestShape) !s57.Cell {
+    var nodes = std.AutoHashMap(u64, s57.LonLat).init(a);
+    var edges = std.AutoHashMap(u32, usize).init(a);
+    const vecs = try a.alloc(s57.VectorRecord, shapes.len);
+    const feats = try a.alloc(s57.Feature, shapes.len);
+    for (shapes, vecs, feats, 1..) |sh, *v, *f, n| {
+        const id: u32 = @intCast(n);
+        const area = sh.size > 0;
+        const rcnm: u8 = if (area) s57.RCNM_VC else s57.RCNM_VI;
+        try nodes.put((@as(u64, rcnm) << 32) | id, s57.LonLat.init(sh.x, sh.y));
+        v.* = .{ .rcnm = rcnm, .rcid = id, .points = &.{}, .soundings = &.{} };
+        if (area) {
+            const corners = try a.dupe(s57.LonLat, &.{
+                s57.LonLat.init(sh.x + sh.size, sh.y),
+                s57.LonLat.init(sh.x + sh.size, sh.y + sh.size),
+                s57.LonLat.init(sh.x, sh.y + sh.size),
+            });
+            v.* = .{ .rcnm = s57.RCNM_VE, .rcid = id, .points = corners, .soundings = &.{}, .begin_node = id, .end_node = id };
+            try edges.put(id, n - 1);
+        }
+        const refs = try a.dupe(s57.SpatialRef, &.{.{ .name = .{ .rcnm = v.rcnm, .rcid = id }, .ornt = 1 }});
+        f.* = .{ .rcnm = 100, .rcid = id, .prim = if (area) 3 else 1, .objl = sh.objl, .refs = refs, .attrs = sh.attrs };
+    }
+    return .{
+        .params = .{},
+        .vectors = vecs,
+        .features = feats,
+        .nodes = nodes,
+        .edges = edges,
+        .sounding_vecs = std.AutoHashMap(u64, usize).init(a),
+        .arena = std.heap.ArenaAllocator.init(a),
+    };
+}
+
+test "a point has the position quality of its node" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { quapos: i32, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .quapos = 4, .want = "4" }, // approximate
+        .{ .quapos = 5, .want = "5" }, // position doubtful
+        .{ .quapos = 8, .want = "4" }, // reported, not confirmed
+        .{ .quapos = 1, .want = null }, // surveyed
+        .{ .quapos = 0, .want = null },
+    }) |c| {
+        errdefer std.debug.print("QUAPOS {d}\n", .{c.quapos});
+        const cell = try squaresCell(a, &.{.{ .objl = 86, .x = 5, .y = 5 }});
+        cell.vectors[0].quapos = c.quapos;
+        const got = (try adaptCell(a, &cell))[0].root.resolve("").?.simpleValue("qualityOfHorizontalMeasurement");
+        if (c.want) |w| try t.expectEqualStrings(w, got.?) else try t.expect(got == null);
+    }
+}
+
+test "a structure over each kind of charted water is in the water" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // DEPARE, DRGARE, UNSARE, then LNDARE, with a landmark in each one.
+    for ([_]u16{ 42, 46, 154, s57.OBJL_LNDARE }) |ground| {
+        errdefer std.debug.print("ground {d}\n", .{ground});
+        const cell = try squaresCell(a, &.{
+            .{ .objl = 74, .x = 5, .y = 5 },
+            .{ .objl = ground, .x = 0, .y = 0, .size = 10 },
+        });
+        const in_water = (try adaptCell(a, &cell))[0].root.resolve("").?.simpleValue("inTheWater");
+        try t.expectEqual(ground != s57.OBJL_LNDARE, in_water != null);
+    }
 }
 
 test "inTheWater end-to-end: a LNDMRK over DEPARE geometry gets inTheWater=true (land excludes)" {
@@ -2282,6 +3206,120 @@ test "a repeated name attribute reads the same way the surface reads it" {
     try std.testing.expectEqualStrings("Eerste", adapted[0].root.resolve("featureName:2").?.simpleValue("name").?);
     try std.testing.expectEqualStrings("First", feats[0].attr(s57.ATTR_OBJNAM).?);
     try std.testing.expectEqualStrings("Eerste", feats[0].attr(s57.ATTR_NOBJNM).?);
+}
+
+test "a name that ends with a line break has none on the chart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The calling-in line and the berth of S-64 3.6.5a end their names so.
+    const names = [_]s57.Attr{
+        .{ .code = s57.ATTR_OBJNAM, .value = "Pier 6\r\n" },
+        .{ .code = s57.ATTR_NOBJNM, .value = "\tKai 6 \n" },
+    };
+    const blank = [_]s57.Attr{.{ .code = s57.ATTR_OBJNAM, .value = "\r\n" }};
+    const feats = [_]s57.Feature{
+        .{ .rcnm = 100, .rcid = 1, .prim = 3, .objl = 13, .attrs = &names },
+        .{ .rcnm = 100, .rcid = 2, .prim = 3, .objl = 13, .attrs = &blank },
+    };
+    var cell = s57.Cell{
+        .params = .{},
+        .vectors = &.{},
+        .features = &feats,
+        .nodes = std.AutoHashMap(u64, s57.LonLat).init(a),
+        .edges = std.AutoHashMap(u32, usize).init(a),
+        .sounding_vecs = std.AutoHashMap(u64, usize).init(a),
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+    };
+    defer cell.arena.deinit();
+
+    const adapted = try adaptCell(a, &cell);
+    try std.testing.expectEqualStrings("Pier 6", adapted[0].root.resolve("featureName:1").?.simpleValue("name").?);
+    try std.testing.expectEqualStrings("Kai 6", adapted[0].root.resolve("featureName:2").?.simpleValue("name").?);
+    try std.testing.expect(adapted[1].root.resolve("featureName:1") == null);
+}
+
+test "truncatedDate gives the 8 places of an S-101 date" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = [_][2][]const u8{
+        .{ "20270401", "20270401" }, .{ "--0401", "----0401" }, .{ "--04", "----04--" },
+        .{ "202704", "202704--" },   .{ "2027", "" },           .{ "--04--", "----04--" },
+        .{ "", "" },                 .{ "--", "" },             .{ "--1301", "" },
+        .{ "20270400", "" },         .{ "0401", "" },           .{ "spring", "" },
+    };
+    for (rows) |row| try std.testing.expectEqualStrings(row[1], try truncatedDate(arena.allocator(), row[0]));
+}
+
+test "the dates of an object give its date ranges, for a class that has them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const dates = [_]s57.Attr{
+        .{ .code = s57.ATTR_DATSTA, .value = "20270101" },
+        .{ .code = s57.ATTR_DATEND, .value = "20291231" },
+        .{ .code = s57.ATTR_PERSTA, .value = "--0401" },
+        .{ .code = s57.ATTR_PEREND, .value = "--10" },
+    };
+    const start = [_]s57.Attr{.{ .code = s57.ATTR_DATSTA, .value = "20270101" }};
+    const feats = [_]s57.Feature{
+        .{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = 17, .attrs = &dates }, // BOYLAT
+        .{ .rcnm = 100, .rcid = 2, .prim = 1, .objl = 17, .attrs = &start },
+        .{ .rcnm = 100, .rcid = 3, .prim = 1, .objl = 17 },
+        .{ .rcnm = 100, .rcid = 4, .prim = 3, .objl = 42, .attrs = &dates }, // DEPARE has no dates
+    };
+    var cell = testCell(a, &feats);
+    defer cell.arena.deinit();
+    const adapted = try adaptCell(a, &cell);
+    try std.testing.expectEqual(@as(usize, 4), adapted.len);
+
+    const fixed = adapted[0].root.resolve("fixedDateRange:1") orelse return error.NoRange;
+    try std.testing.expectEqualStrings("20270101", fixed.simpleValue("dateStart").?);
+    try std.testing.expectEqualStrings("20291231", fixed.simpleValue("dateEnd").?);
+    const season = adapted[0].root.resolve("periodicDateRange:1") orelse return error.NoRange;
+    try std.testing.expectEqualStrings("----0401", season.simpleValue("dateStart").?);
+    try std.testing.expectEqualStrings("----10--", season.simpleValue("dateEnd").?);
+    const from = adapted[1].root.resolve("fixedDateRange:1") orelse return error.NoRange;
+    try std.testing.expect(from.simpleValue("dateEnd") == null);
+    for (adapted[1..], [_]usize{ 1, 0, 0 }) |ad, n| {
+        try std.testing.expectEqual(n, ad.root.childCount("fixedDateRange"));
+        try std.testing.expectEqual(@as(usize, 0), ad.root.childCount("periodicDateRange"));
+    }
+    for (adapted) |ad| try std.testing.expect(ad.root.simpleValue("dateStart") == null);
+}
+
+test "a note or a text file in the national language alone gives information" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const note = [_]s57.Attr{.{ .code = s57.ATTR_NINFOM, .value = "R\u{E9}gates" }};
+    const file = [_]s57.Attr{.{ .code = s57.ATTR_NTXTDS, .value = "TEST01A.TXT" }};
+    const all = [_]s57.Attr{
+        .{ .code = s57.ATTR_INFORM, .value = "Races" },
+        .{ .code = s57.ATTR_NINFOM, .value = "R\u{E9}gates" },
+    };
+    const feats = [_]s57.Feature{
+        .{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = 17, .attrs = &note },
+        .{ .rcnm = 100, .rcid = 2, .prim = 1, .objl = 17, .attrs = &file },
+        .{ .rcnm = 100, .rcid = 3, .prim = 1, .objl = 17, .attrs = &all },
+    };
+    var cell = testCell(a, &feats);
+    defer cell.arena.deinit();
+    const adapted = try adaptCell(a, &cell);
+    try std.testing.expectEqual(@as(usize, 3), adapted.len);
+
+    const n = adapted[0].root.resolve("information:1") orelse return error.NoInformation;
+    try std.testing.expectEqualStrings("R\u{E9}gates", n.simpleValue("text").?);
+    try std.testing.expectEqualStrings("und", n.simpleValue("language").?);
+    const t = adapted[1].root.resolve("information:1") orelse return error.NoInformation;
+    try std.testing.expectEqualStrings("TEST01A.TXT", t.simpleValue("fileReference").?);
+    try std.testing.expect(t.simpleValue("text") == null);
+    // The two texts of one note are two instances, the English one first.
+    try std.testing.expectEqual(@as(usize, 2), adapted[2].root.childCount("information"));
+    try std.testing.expectEqualStrings("Races", adapted[2].root.resolve("information:1").?.simpleValue("text").?);
 }
 
 test "languages lists the non-English featureName languages" {

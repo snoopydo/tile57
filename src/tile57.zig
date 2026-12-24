@@ -36,6 +36,14 @@ const chart = @import("chart.zig");
 pub const Chart = chart.Chart;
 pub const Format = chart.Format;
 pub const ChartInput = chart.ChartInput;
+/// The open of one source chart (.000), S-57 or native S-101, with its updates:
+/// `source.read` takes the files from a folder, `source.open` gives the parsed
+/// chart and a `source.Report` of each update that is not in it.
+/// `Chart.openFile` and `Chart.openFiles` use it, and `Chart.report` gives the
+/// report of an open chart.
+pub const source = @import("s101").source;
+/// The report of an open chart or of a set: `Chart.report`.
+pub const SetReport = chart.SetReport;
 pub const Progress = chart.Progress;
 /// A draw-ready GPU scene: geometry already triangulated, in paint order, and
 /// split into one-pipeline ranges. Built by `Chart.renderGpuScene` (one chart) or
@@ -47,6 +55,8 @@ pub const GpuScene = chart.GpuScene;
 pub const ChartMeta = chart.ChartMeta;
 pub const ChartBytes = chart.ChartBytes;
 pub const ChartReadFn = chart.ChartReadFn;
+/// The text of an error of this API, for a person.
+pub const errorText = @import("errors").describe;
 /// Free bytes returned by the render / bake entry points.
 pub const freeBytes = chart.freeBytes;
 /// Warm the embedded S-101 catalogue + Lua rules once, before serving.
@@ -69,6 +79,46 @@ pub const RasterEncoding = raster.Encoding;
 /// The raster-chart readers (`raster.mbtiles`, `raster.bakebsb`) and their error set.
 pub const raster = @import("raster");
 
+// ---- ENC: the raw S-57 source ----------------------------------------------
+/// The writer of ENC base cells (.000). `enc.Builder` makes the records of
+/// points, lines, and areas, and `enc.writeCell` writes the records as ISO
+/// 8211. A written cell reads back with `formats.s57.parseCell` and bakes
+/// like any other chart.
+pub const enc = struct {
+    const w = @import("s57").write;
+    pub const Builder = w.Builder;
+    pub const Dataset = w.Dataset;
+    pub const Cell = w.Cell;
+    pub const Point = w.Point;
+    pub const Attr = w.Attr;
+    pub const Codes = w.Codes;
+    pub const Detail = w.Detail;
+    pub const CheckError = w.CheckError;
+    /// Write a cell. The caller owns the bytes.
+    pub const writeCell = w.writeCell;
+    /// Check the records of a cell, as `writeCell` does before it writes.
+    pub const check = w.check;
+    /// The cell of the reader as the input of `writeCell`.
+    pub const fromReader = w.fromReader;
+    /// The role of a feature pointer (RIND), for `Builder.relate`.
+    pub const Rind = w.Rind;
+    /// A small chart in JSON (`Description.parse`), written as a base cell.
+    pub const Description = @import("s57").describe.Description;
+
+    const schema = @import("s101").schema;
+    /// The attributes of an S-57 object class, with their types, units, and
+    /// enumerated values. The data comes from the vendored S-101 feature
+    /// catalogue, through the S-57 aliases of its classes and attributes.
+    /// It is not the S-57 object catalogue: an attribute that S-101 does
+    /// not bind, for example SORIND, is not in the list.
+    pub const classAttributes = schema.classAttributes;
+    /// The description of one S-57 attribute, for an attribute that the
+    /// caller adds to a class by hand.
+    pub const attributeInfo = schema.attributeInfo;
+    pub const ClassInfo = schema.ClassInfo;
+    pub const AttrInfo = schema.AttrInfo;
+};
+
 // ---- Bake: charts -> per-chart PMTiles archives ----------------------------
 /// Bake each chart to its own PMTiles at its compilation scale — the input the
 /// compositor serves from. Strictly one chart, one archive.
@@ -88,6 +138,9 @@ pub const bake = struct {
     pub const Assets = BakeAssets;
     pub const Progress = chart.BakeProgress;
     pub const Label = chart.BakeLabel;
+    /// The options of `chartsToFiles` and `zipCharts`: the aux files, and the
+    /// S-57 feature links in the tiles.
+    pub const Options = chart.BakeOptions;
 };
 
 // ---- Zip: charts inside a .zip ---------------------------------------------
@@ -223,6 +276,8 @@ pub const style = struct {
     pub const json = mod.json;
     pub const displayDenom = mod.displayDenom;
     pub const displayDenomZ = mod.displayDenomZ;
+    /// CSS px in one mm: the scale of the lines and of the symbols.
+    pub const linestyle_px_per_mm = mod.linestyle_px_per_mm;
     pub const scaminDisplayZoom = mod.scaminDisplayZoom;
     pub const scaminGateK = mod.scaminGateK;
     pub const buildFromTemplate = mod.buildFromTemplate;
@@ -254,9 +309,14 @@ pub const symbology = struct {
     pub const Params = mod.Params;
     pub const MAX_PX = mod.MAX_PX;
     pub const MAX_PIXEL_RATIO = mod.MAX_PIXEL_RATIO;
+    pub const MAX_PATTERN_CELL_PX = mod.MAX_PATTERN_CELL_PX;
+    pub const PngError = mod.PngError;
     pub const check = mod.check;
     pub const list = mod.list;
     pub const png = mod.png;
+    pub const fault = mod.fault;
+    pub const patternCell = mod.patternCell;
+    pub const patternCellPx = mod.patternCellPx;
 };
 /// The S-52 mariner display settings model (`style.mariner.Settings`).
 pub const Mariner = style.mariner.Settings;
@@ -277,6 +337,7 @@ pub const sprite = struct {
     pub const mlnPpm = mod.mlnPpm;
     pub const spriteMln = mod.spriteMln;
     pub const spriteMlnOpts = mod.spriteMlnOpts;
+    pub const spritePatterns = mod.spritePatterns;
     pub const RunImage = mod.RunImage;
     pub const renderSymbolRun = mod.renderSymbolRun;
     pub const parseSymbol = mod.parseSymbol;
@@ -301,6 +362,91 @@ pub const gzip = @import("tiles").gzip; // gzip (tile payloads, PMTiles internal
 pub const band = @import("tiles").band; // compilation-scale -> zoom-range mapping
 pub const scene = @import("scene"); // S-57 + portrayal -> tile surface
 pub const bake_enc = @import("scene").bake_enc; // the banded chart baker
+
+// ---- Portrayal ----------------------------------------------------------------
+/// The S-101 portrayal of one parsed chart: the drawing instructions of each
+/// feature, as the catalogue rules give them, for one set of mariner
+/// settings. The test runner of the specifications reads them.
+pub const portray = struct {
+    const mod = @import("portray");
+    /// The mariner settings that the rules read (the context parameters).
+    pub const Context = mod.Context;
+    /// The instruction text of each feature of a parsed chart, by feature
+    /// index (null: no rule, or no output). `rules_dir` "" is the embedded
+    /// catalogue. All memory comes from `arena`.
+    pub const cell = mod.portrayCellWith;
+    /// One event of a rule trace: the entry `rule`, a `call` of a rule
+    /// function, an `attr` read, a `spatial` query, the `emit` of the
+    /// instruction text, or a rule `err`.
+    pub const TraceEvent = mod.TraceEvent;
+    /// The trace of one feature: its index, its instruction text, and its
+    /// events in order (the `rule` event first).
+    pub const FeatureTrace = mod.FeatureTrace;
+    /// Portray a parsed chart and trace the features `indexes`: one entry for
+    /// each index, in the order of `indexes`. The pass portrays the whole
+    /// chart, so the instruction text of each feature is the same as `cell`
+    /// gives. `rules_dir` "" is the embedded catalogue. All memory comes from
+    /// `arena`. Not thread-safe across one chart; each thread may run its own.
+    pub const traced = mod.traced;
+    /// Turn the warnings of the rules on stderr off (true) or on.
+    pub const setQuiet = mod.setQuiet;
+    /// One thing that an instruction stream draws: a fill, a pattern, a
+    /// symbol, a line, or a text, with its viewing group, drawing priority,
+    /// display plane, and the index of its instruction.
+    pub const Item = mod.Item;
+    /// The display items of one instruction stream, in instruction order.
+    /// All memory comes from `arena`. The call has no shared state.
+    pub const items = mod.items;
+    /// The options of `feature`: the folder of the rule files ("" is the
+    /// embedded catalogue), and `trace`, the rule trace of each feature.
+    pub const Options = mod.Options;
+    /// One attribute of the S-101 view of a feature: a simple attribute and
+    /// its values, or a complex attribute and its instances.
+    pub const Attribute = mod.Attribute;
+    /// The portrayal of one described feature: its S-101 class and
+    /// attributes, its instruction stream, its display items, and its rule
+    /// trace when `Options.trace` is set.
+    pub const FeatureResult = mod.FeatureResult;
+    /// The time of each step of `feature` in nanoseconds: write, parse,
+    /// adapt, rules, and the total.
+    pub const Timings = mod.Timings;
+    /// The result of `feature`: one `FeatureResult` for each input feature,
+    /// and the timings.
+    pub const Result = mod.Result;
+    /// Portray the features of a chart that the caller describes with
+    /// `enc.Builder`. The features go the path of a real chart: the writer,
+    /// the reader, the S-101 adapter, and the rules. `features[i]` of the
+    /// result belongs to feature i of the input. The feature pointers of
+    /// `enc.Builder.relate` go with the chart, so the rules see the links of
+    /// an aid to its light and its topmark. A chart that does not pass the
+    /// checks of the writer gives `enc.CheckError`. All memory comes from
+    /// `arena`. The call is not synchronized: one call at a time on a thread.
+    pub const feature = mod.feature;
+    /// Portray some features of a parsed chart: `features[i]` of the result
+    /// belongs to the feature `indexes[i]`. The result type and the options
+    /// are those of `feature`. The pass portrays the whole chart, so the
+    /// instructions are the same as `cell` gives. An index outside the chart
+    /// gives error.NoFeature. All memory comes from `arena`. The call is not
+    /// synchronized: one call at a time on a thread.
+    pub const cellFeatures = mod.cellFeatures;
+    /// The `Context` of the settings of the mariner. The language text is in
+    /// `arena`.
+    pub const marinerContext = chart.featurepng.marinerContext;
+    /// How `png` draws: the size, the zoom, the centre, the palette, the ground
+    /// colour, the features that draw, and the settings of the mariner.
+    pub const PngParams = chart.featurepng.Params;
+    /// The largest side of the picture of `png`, in device px.
+    pub const MAX_PNG_PX = chart.featurepng.MAX_PX;
+    /// The largest pixel ratio of `png`.
+    pub const MAX_PNG_PIXEL_RATIO = chart.featurepng.MAX_PIXEL_RATIO;
+    /// The PNG of the features of a chart that the caller describes, over a
+    /// ground of one colour. The input is that of `feature`. The caller owns
+    /// the bytes. The call is not synchronized: one call at a time on a thread.
+    pub const png = chart.featurepng.png;
+    /// The reason that `png` gives error.InvalidParams, with the field and its
+    /// limit. Null when the parameters pass.
+    pub const pngFault = chart.featurepng.fault;
+};
 
 // ---- Render surfaces -------------------------------------------------------
 /// The Surface/Canvas rendering path: PNG raster, vector PDF, ASCII, and the

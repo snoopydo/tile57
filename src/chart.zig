@@ -1,10 +1,11 @@
 //! The tile57 engine API, in Zig. A `Chart` is an embeddable nautical-chart
-//! tile source: open it from in-memory bytes (a PMTiles archive or raw S-57 ENC
-//! cells) and it serves decompressed Mapbox Vector Tiles by (z, x, y). Multi-cell
-//! ENC_ROOT sources index cells cheaply and parse + portray them lazily per
-//! requested tile (LRU-bounded), so a host can open the whole NOAA catalogue
-//! instantly and pay only for the cells under the current view. Baking is
-//! strictly per-cell: each cell to its own PMTiles archive.
+//! tile source: open it from a file or from in-memory bytes (a PMTiles archive, or
+//! one source chart, S-57 or native S-101) and it serves decompressed Mapbox
+//! Vector Tiles by (z, x, y). A set (an ENC_ROOT) gives metadata and features: it
+//! indexes its cells cheaply, and parses one when a call reads it. Baking is
+//! strictly per-cell: each cell to its own PMTiles archive. Every open of a source
+//! chart goes through s101.source, and `Chart.report` says which updates it did
+//! not use.
 //!
 //! This is the single source of truth; the C ABI (capi.zig / include/tile57.h)
 //! is a thin shim over these types. The engine uses a single thread-safe
@@ -37,11 +38,15 @@ const style = @import("style"); // displayDenomZ (the physical display-scale for
 const cell_coverage = @import("coverage"); // per-cell M_COVR coverage embedded in archive metadata
 const compose_mod = @import("compose"); // the runtime compositor (compose-backed view renders)
 const zipsrc = @import("zipsrc"); // charts read straight out of a .zip
+const source = s101.source; // the open of a source chart, with its updates
+const errors = @import("errors"); // the text of each error
 const auxfiles = @import("auxfiles"); // the text and pictures a cell points at
 const raster_pkg = @import("raster"); // picture charts, for the inventory probe
 /// The symbology of the catalogue, one item at a time (the sheet and the
 /// symbology PNGs).
 pub const symbology = @import("render/symbology.zig");
+/// The picture of described features (`portray.png` of the public API).
+pub const featurepng = @import("render/featurepng.zig");
 
 // lua_shim.c is compiled into every binary that links the portray module, and
 // it references 30 symbols exported from portray.zig, s101/catalogue.zig and
@@ -231,9 +236,8 @@ pub const ChartBytes = extern struct {
 };
 
 /// Streaming cell reader: fill `out` with cell `index`'s malloc'd bytes (the
-/// engine frees them), returning true on success. Called on demand the first
-/// time a tile needs the cell (and again after the cell is LRU-evicted), so the
-/// host holds only the working set's bytes — not the whole ENC_ROOT.
+/// engine frees them), returning true on success. Called each time a call reads the
+/// cell, so the host holds only the bytes of one cell — not the whole ENC_ROOT.
 pub const ChartReadFn = *const fn (user: ?*anyopaque, index: usize, out: *ChartBytes) callconv(.c) bool;
 
 /// Free bytes returned by the render / bake / JSON entry points (page-allocator owned).
@@ -245,10 +249,12 @@ pub fn freeBytes(bytes: []u8) void {
 
 const CellBackend = struct {
     cell: s57.Cell,
+    report: source.Report, // in the arena of `cell`
     portrayal: ?[]const ?[]const u8 = null, // per-feature default S-101 instruction stream
     portrayal_plain: ?[]const ?[]const u8 = null, // PlainBoundaries variant (areas)
     portrayal_simplified: ?[]const ?[]const u8 = null, // SimplifiedSymbols variant (points)
     portrayal_lights: ?[]const ?[]const u8 = null, // FullLightLines variant (sectored lights)
+    dangers: ?[]const s57.danger.Entry = null, // the results of the danger rules
     portrayal_national: []const scene.LangStreams = &.{}, // one pass per national language
     portray_arena: ?*std.heap.ArenaAllocator = null,
     coverage: []const []const []const s57.LonLat = &.{}, // M_COVR (in portray_arena)
@@ -287,6 +293,7 @@ fn cellRef(cb: *CellBackend) scene.CellRef {
         .portrayal_plain = cb.portrayal_plain,
         .portrayal_simplified = cb.portrayal_simplified,
         .portrayal_lights = cb.portrayal_lights,
+        .dangers = cb.dangers,
         .portrayal_national = cb.portrayal_national,
         .geo = cb.geo,
         .geo_world = cb.geo_world,
@@ -294,60 +301,60 @@ fn cellRef(cb: *CellBackend) scene.CellRef {
     };
 }
 
-// One cell in the lazy ENC_ROOT index: its owned bytes + cheap metadata (bbox +
-// navigational band), parsed + portrayed ON DEMAND the first time a requested tile
-// needs it, then kept until evicted by the LRU.
+// One chart of a set (an ENC_ROOT, or charts in memory): its cheap metadata, and
+// its files when the set holds them. The set gives metadata and features, and no
+// pictures, so nothing keeps a parsed chart of a large set.
 const LazyCell = struct {
-    base: []u8,
-    updates: [][]u8,
+    /// Owned. Empty for a chart that the set reads on demand.
+    files: source.Files = .{ .base = &.{} },
     /// Source cell name for the pick report (gpa-owned copy; the host's input bytes
-    /// are borrowed only for the open call). "" = unknown. Freed in lazyFreeCell.
+    /// are borrowed only for the open call). "" = unknown.
     name: []const u8 = "",
     bbox: [4]f64, // [west, south, east, north]
     band: bake_enc.Band,
     cscl: i32 = 0, // compilation-scale denominator (peeked; 0 = unknown)
-    cell: ?s57.Cell = null,
-    portrayal: ?[]const ?[]const u8 = null,
-    portrayal_plain: ?[]const ?[]const u8 = null,
-    portrayal_simplified: ?[]const ?[]const u8 = null,
-    portrayal_lights: ?[]const ?[]const u8 = null,
-    portrayal_national: []const scene.LangStreams = &.{},
-    arena: ?*std.heap.ArenaAllocator = null,
-    tick: u64 = 0, // LRU: last tile that used this cell
-    // M_COVR(CATCOV=1) coverage polygons, assembled once from `cell` for best-band
-    // suppression. Lives in cell.arena, freed (and reset) when the cell unloads.
-    coverage: ?[]const []const []const s57.LonLat = null,
-    // Distinct SCAMIN denominators (cell.arena, computed on load) — the cell's
-    // slice of the tilejson scamin ladder (client filter-gate crossings).
-    scamins: []const u32 = &.{},
-    // Sector-figure reach (scene.collectLightReach), computed on first load from
-    // the portrayal streams and KEPT after eviction (plain values, no arena) so
-    // tileRefs' reach candidacy doesn't have to reload the cell to test it.
-    // Until the first load (light_known == false) the cell is provisionally a
-    // candidate within a one-tile ring of its bbox — loading it then resolves
-    // the exact reach.
-    light_known: bool = false,
-    light_bbox: ?[4]f64 = null,
-    light_range_m: f64 = 0,
-    // Streaming: when the source has a reader, `base`/`updates` are empty until the
-    // cell is first needed (read on demand into gpa, freed on eviction), so only
-    // the LRU working set's bytes are held. `index` is passed to the reader.
-    streaming: bool = false,
-    index: usize = 0,
+    /// The parsed chart, for a set of one. Its open parses it, so that a chart
+    /// that does not read is an error there.
+    opened: ?source.Opened = null,
+    /// The chart is in `Chart.lost`.
+    lost: bool = false,
+    noted: bool = false, // stderr has what the chart lacks
+    index: usize = 0, // passed to the reader
 };
 
 const LazySource = struct {
     cells: []LazyCell,
-    rules_dir: []u8, // owned (lazy portrayal needs it after open returns)
-    tick: u64 = 0,
-    loaded: usize = 0,
-    max_loaded: usize = 256, // LRU budget on parsed+portrayed cells (wide views)
     reader: ?ChartReadFn = null, // streaming: read a cell's bytes on demand
     reader_user: ?*anyopaque = null,
     // Path-backed streaming (chart-api.md): when the chart was opened from an on-disk
-    // ENC_ROOT, this owns the retained Io + Dir + per-cell paths and is the
-    // reader_user; freed in deinit. null for byte/reader-supplied streaming.
+    // ENC_ROOT, this owns the retained Io + Dir + per-cell paths, and the reads
+    // use it; freed in deinit. null for byte/reader-supplied streaming.
     path_ctx: ?*PathCtx = null,
+
+    /// The file that a chart comes from, or the name that the caller gave.
+    fn fileOf(ls: *const LazySource, lc: *const LazyCell) []const u8 {
+        return if (ls.path_ctx) |c| c.paths[lc.index] else lc.name;
+    }
+
+    /// Reads the files of a chart and opens it. The caller frees the cell.
+    fn open(ls: *LazySource, lc: *const LazyCell) !source.Opened {
+        if (ls.path_ctx) |c| {
+            var files = try source.read(c.io, gpa, c.dir, c.paths[lc.index], &c.crcs);
+            defer files.deinit(gpa);
+            return source.open(gpa, files);
+        }
+        const rd = ls.reader orelse return source.open(gpa, lc.files);
+        var cb: ChartBytes = .{};
+        if (!rd(ls.reader_user, lc.index, &cb)) return error.ReadFailed;
+        defer freeCellBytes(&cb);
+        const n = if (cb.updates != null and cb.update_lens != null) cb.update_count else 0;
+        const ups = try gpa.alloc([]const u8, n);
+        defer gpa.free(ups);
+        for (ups, 0..) |*u, k| u.* = cb.updates.?[k][0..cb.update_lens.?[k]];
+        const files = try source.Files.fromBytes(gpa, lc.name, cb.base[0..cb.base_len], ups);
+        defer gpa.free(files.updates);
+        return source.open(gpa, files);
+    }
 };
 
 // Owned state for a path-backed streaming chart: the retained filesystem handles +
@@ -409,158 +416,35 @@ fn isDirIo(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-// libc-malloc'd copy of `bytes` (the streaming reader transfers ownership to the
-// engine, which frees via freeCellBytes/std.c.free). null on OOM.
-fn cdup(bytes: []const u8) ?[*]u8 {
-    const p = std.c.malloc(bytes.len) orelse return null;
-    const dst: [*]u8 = @ptrCast(p);
-    @memcpy(dst[0..bytes.len], bytes);
-    return dst;
-}
-
 // Peek `relpath`'s bbox+scale; on success append an index-aligned meta + a gpa-owned
-// copy of the path. Cells that don't read / have no coverage bbox are skipped (both
-// lists), keeping meta[i] and paths[i] aligned with the streaming cell index.
-fn addPathCell(io: std.Io, dir: std.Io.Dir, relpath: []const u8, metas: *std.ArrayList(ChartMeta), paths: *std.ArrayList([]u8), want_crc: ?u32) !bool {
-    const bytes = dir.readFileAlloc(io, relpath, gpa, .limited(MAX_CELL_BYTES)) catch {
-        note("CHART LOST {s}: cell did not read\n", .{relpath});
-        return false;
-    };
+// copy of the path. A chart that does not read or has no extent is an error, and
+// both lists stay as they were, so meta[i] and paths[i] stay aligned.
+fn addPathCell(io: std.Io, dir: std.Io.Dir, relpath: []const u8, metas: *std.ArrayList(ChartMeta), paths: *std.ArrayList([]u8), want_crc: ?u32) !void {
+    const bytes = try dir.readFileAlloc(io, relpath, gpa, .limited(MAX_CELL_BYTES));
     defer gpa.free(bytes);
     // S-57 Part 3 3.4: the catalogue may include a CRC per file. A cell whose
     // bytes disagree with it is not the cell the producer published.
     if (want_crc) |want| {
-        const got = std.hash.Crc32.hash(bytes);
-        if (got != want) {
-            note("CHART LOST {s}: catalogue CRC is {x:0>8}, file is {x:0>8}\n", .{ relpath, want, got });
-            return false;
-        }
+        if (std.hash.Crc32.hash(bytes) != want) return error.WrongCrc;
     }
-    const m = peekAnyMeta(bytes) orelse {
-        note("CHART LOST {s}: cell did not parse\n", .{relpath});
-        return false;
-    };
-    const bb = m.bounds orelse {
-        note("CHART LOST {s}: cell has no extent\n", .{relpath});
-        return false;
-    };
-    try metas.append(gpa, .{ .west = bb[0], .south = bb[1], .east = bb[2], .north = bb[3], .cscl = m.cscl });
-    try paths.append(gpa, try gpa.dupe(u8, relpath));
-    return true;
+    const m = peekMeta(bytes) orelse return error.InvalidCell;
+    const bb = m.bounds orelse return error.NoExtent;
+    const copy = try gpa.dupe(u8, relpath);
+    errdefer gpa.free(copy);
+    try metas.ensureUnusedCapacity(gpa, 1);
+    try paths.append(gpa, copy);
+    metas.appendAssumeCapacity(.{ .west = bb[0], .south = bb[1], .east = bb[2], .north = bb[3], .cscl = m.cscl });
 }
 
-// Internal ChartReadFn for a path-backed chart: read cell `index`'s base .000 + its
-// sequential .001.. updates from the retained dir into libc-malloc'd buffers (the
-// engine frees them via freeCellBytes). Mirrors the baker's per-cell load.
-fn pathRead(user: ?*anyopaque, index: usize, out: *ChartBytes) callconv(.c) bool {
-    const ctx: *PathCtx = @ptrCast(@alignCast(user orelse return false));
-    if (index >= ctx.paths.len) return false;
-    const bpath = ctx.paths[index];
-    const base = ctx.dir.readFileAlloc(ctx.io, bpath, gpa, .limited(MAX_CELL_BYTES)) catch return false;
-    defer gpa.free(base);
-    const cbase = cdup(base) orelse return false;
-    out.* = .{ .base = cbase, .base_len = base.len };
-
-    var ups = std.ArrayList([*]const u8).empty;
-    defer ups.deinit(gpa);
-    var ulens = std.ArrayList(usize).empty;
-    defer ulens.deinit(gpa);
-    const stem = bpath[0 .. bpath.len - 4]; // strip ".000"
-    var nums = updateNumbersFor(ctx.dir, ctx.io, bpath) catch std.ArrayList(u32).empty;
-    defer nums.deinit(gpa);
-    for (nums.items) |u| {
-        const upn = std.fmt.allocPrint(gpa, "{s}.{d:0>3}", .{ stem, u }) catch break;
-        defer gpa.free(upn);
-        const ub = ctx.dir.readFileAlloc(ctx.io, upn, gpa, .limited(MAX_CELL_BYTES)) catch break;
-        defer gpa.free(ub);
-        // An update whose bytes disagree with the catalogue is damaged. Stop
-        // the chain here and keep what applied before it, the policy a corrupt
-        // update already follows.
-        if (ctx.crcs.get(upn)) |want| {
-            const got = std.hash.Crc32.hash(ub);
-            if (got != want) {
-                note("UPDATE LOST {s}: catalogue CRC is {x:0>8}, file is {x:0>8}\n", .{ upn, want, got });
-                break;
-            }
-        }
-        const cub = cdup(ub) orelse break;
-        ulens.append(gpa, ub.len) catch {
-            std.c.free(cub);
-            break;
-        };
-        ups.append(gpa, cub) catch {
-            std.c.free(cub);
-            _ = ulens.pop();
-            break;
-        };
-    }
-    if (ups.items.len > 0) {
-        const uarr = std.c.malloc(ups.items.len * @sizeOf([*]const u8)) orelse return true;
-        const larr = std.c.malloc(ups.items.len * @sizeOf(usize)) orelse {
-            std.c.free(uarr);
-            return true;
-        };
-        const udst: [*][*]const u8 = @ptrCast(@alignCast(uarr));
-        const ldst: [*]usize = @ptrCast(@alignCast(larr));
-        @memcpy(udst[0..ups.items.len], ups.items);
-        @memcpy(ldst[0..ulens.items.len], ulens.items);
-        out.updates = @ptrCast(udst);
-        out.update_lens = ldst;
-        out.update_count = ups.items.len;
-    }
-    return true;
-}
-
-// Read a streaming cell's bytes via the host reader into gpa-owned base/updates
-// (freeing the host's originals). Returns false if the reader declines/fails.
-fn streamRead(ls: *LazySource, lc: *LazyCell) bool {
-    const rd = ls.reader orelse return false;
-    var cb: ChartBytes = .{};
-    if (!rd(ls.reader_user, lc.index, &cb)) return false;
-    const base = gpa.dupe(u8, cb.base[0..cb.base_len]) catch {
-        freeCellBytes(&cb);
-        return false;
-    };
-    var ups: [][]u8 = &.{};
-    if (cb.update_count > 0 and cb.updates != null and cb.update_lens != null) {
-        const arr = gpa.alloc([]u8, cb.update_count) catch {
-            gpa.free(base);
-            freeCellBytes(&cb);
-            return false;
-        };
-        var k: usize = 0;
-        while (k < cb.update_count) : (k += 1) {
-            arr[k] = gpa.dupe(u8, cb.updates.?[k][0..cb.update_lens.?[k]]) catch {
-                for (arr[0..k]) |u| gpa.free(u);
-                gpa.free(arr);
-                gpa.free(base);
-                freeCellBytes(&cb);
-                return false;
-            };
-        }
-        ups = arr;
-    }
-    freeCellBytes(&cb);
-    lc.base = base;
-    lc.updates = ups;
-    return true;
-}
-
-/// A parsed .000 chart: the geometry cell plus, for a NATIVE S-101 dataset, its
-/// pre-built portrayal records (so portray bypasses the S-57 -> S-101 adapter).
-const CellLoad = struct { cell: s57.Cell, adapted: ?[]const s101.adapter.Adapted = null };
-
-/// Parse a .000 chart, auto-detecting S-101 vs S-57 from the file itself, and apply
-/// its sequential `.001…` update chain. A native S-101 dataset (S-100 Part 10a)
 /// A cell's compilation scale and extent, whichever model it is in.
 ///
 /// s57.peekMeta reads the S-57 DSPM and the raw SG2D/SG3D coordinates. A native
 /// S-101 dataset has neither, so it reported no extent and every caller dropped
-/// the chart, though parseAnyCell parses it. S-101 keeps its display scale on a
+/// the chart, though source.open parses it. S-101 keeps its display scale on a
 /// DataCoverage feature's attributes, which needs the record assembly, so the
 /// native branch parses the dataset instead of peeking it. Native charts are the
 /// rare path and were being lost outright, so the cost buys correctness.
-fn peekAnyMeta(bytes: []const u8) ?s57.CellMeta {
+pub fn peekMeta(bytes: []const u8) ?s57.CellMeta {
     if (s101.dataset.detect(bytes)) {
         var loaded = s101.native.parseDataset(gpa, bytes, &.{}) catch return null;
         defer loaded.cell.deinit();
@@ -577,34 +461,17 @@ fn peekAnyMeta(bytes: []const u8) ?s57.CellMeta {
 /// update number, and two bytes of the file name read as an agency code. A
 /// native dataset gets its identity from the S-101 reader instead. Strings are
 /// duped into `a`, so the row outlives the bytes it was read from.
-fn peekAnyInfo(a: std.mem.Allocator, base: []const u8, updates: []const []const u8) ?s57.CellInfo {
-    if (!s101.dataset.detect(base)) return s57.peekCellInfo(a, base, updates);
+fn peekAnyInfo(a: std.mem.Allocator, base: []const u8) ?s57.CellInfo {
+    if (!s101.dataset.detect(base)) return s57.peekCellInfo(a, base, &.{});
 
     const id = s101.dataset.peekIdentity(base) orelse return null;
-    const m = peekAnyMeta(base) orelse return null;
+    const m = peekMeta(base) orelse return null;
     var info = s57.CellInfo{ .scale = m.cscl, .bounds = m.bounds };
     const ext = std.fs.path.extension(id.dsnm);
     info.name = a.dupe(u8, id.dsnm[0 .. id.dsnm.len - ext.len]) catch return null;
     info.edition = a.dupe(u8, id.editionText()) catch return null;
     info.update = a.dupe(u8, id.updateText()) catch return null;
-    // The newest file of this edition gives the update the chart is at, the
-    // same way the S-57 walk reads the last file in the chain.
-    for (updates) |u| {
-        const ui = s101.dataset.peekIdentity(u) orelse continue;
-        if (!std.mem.eql(u8, ui.editionText(), info.edition)) continue;
-        info.update = a.dupe(u8, ui.updateText()) catch continue;
-    }
     return info;
-}
-
-/// assembles via s101.native; an S-57 cell parses via s57. Returns null on failure.
-fn parseAnyCell(base: []const u8, updates: []const []const u8) ?CellLoad {
-    if (s101.dataset.detect(base)) {
-        const l = s101.native.parseDataset(gpa, base, updates) catch return null;
-        return .{ .cell = l.cell, .adapted = l.adapted };
-    }
-    const cell = s57.parseCellWithUpdates(gpa, base, updates) catch return null;
-    return .{ .cell = cell };
 }
 
 /// Portray a cell three ways, using the native adapted set (S-101) when present,
@@ -622,93 +489,10 @@ fn portrayVariantsAny(arena: std.mem.Allocator, cell: *const s57.Cell, adapted: 
     return portray.portrayCellVariants(arena, cell, dir);
 }
 
-// Parse + portray a lazy cell if not already loaded, and stamp its LRU tick.
-fn lazyEnsureLoaded(ls: *LazySource, lc: *LazyCell) void {
-    ls.tick += 1;
-    lc.tick = ls.tick;
-    if (lc.cell != null) return;
-    if (lc.streaming and lc.base.len == 0) {
-        if (!streamRead(ls, lc)) return;
-    }
-    const loaded = parseAnyCell(lc.base, lc.updates) orelse return;
-    var cell = loaded.cell;
-    cell.name = lc.name; // pick-report source-cell badge (gpa-owned, lives with the source)
-    if (gpa.create(std.heap.ArenaAllocator)) |p| {
-        p.* = std.heap.ArenaAllocator.init(gpa);
-        if (portrayVariantsAny(p.allocator(), &cell, loaded.adapted, ls.rules_dir)) |cp| {
-            lc.portrayal = cp.base;
-            lc.portrayal_plain = cp.plain;
-            lc.portrayal_simplified = cp.simplified;
-            lc.portrayal_lights = cp.lights;
-            lc.portrayal_national = nationalPasses(p.allocator(), cp.national);
-            lc.arena = p;
-        } else |_| {
-            p.deinit();
-            gpa.destroy(p);
-        }
-    } else |_| {}
-    // The cell's SCAMIN ladder slice + authoritative scale (cheap feature scan;
-    // cell.arena-owned, so it unloads with the cell).
-    lc.scamins = bake_enc.collectScamins(cell.arena.allocator(), &cell) catch &.{};
-    if (cell.params.cscl > 0) lc.cscl = cell.params.cscl;
-    // Sector-figure reach from the portrayal streams — plain values kept across
-    // unload so reach candidacy never needs a reload just to test it.
-    const lr = scene.collectLightReach(&cell, lc.portrayal);
-    lc.light_bbox = lr.bbox;
-    lc.light_range_m = lr.range_m;
-    lc.light_known = true;
-    lc.cell = cell;
-    ls.loaded += 1;
-}
-
-fn lazyUnload(lc: *LazyCell) void {
-    if (lc.cell) |*c| c.deinit();
-    lc.cell = null;
-    lc.portrayal = null;
-    lc.coverage = null; // backing memory lived in cell.arena, freed by c.deinit()
-    lc.scamins = &.{}; // ditto (cell.arena)
-    lc.portrayal_plain = null;
-    lc.portrayal_simplified = null;
-    lc.portrayal_lights = null;
-    lc.portrayal_national = &.{};
-    if (lc.arena) |p| {
-        p.deinit();
-        gpa.destroy(p);
-        lc.arena = null;
-    }
-    // Streaming cells free their on-demand bytes on unload (reload re-reads), so
-    // only the resident working set holds bytes.
-    if (lc.streaming) {
-        if (lc.base.len > 0) gpa.free(lc.base);
-        for (lc.updates) |u| gpa.free(u);
-        if (lc.updates.len > 0) gpa.free(lc.updates);
-        lc.base = &.{};
-        lc.updates = &.{};
-    }
-}
-
-// Evict LRU loaded cells down to budget, never touching cells used by the tile
-// currently being generated (tick >= keep_from).
-fn lazyEvict(ls: *LazySource, keep_from: u64) void {
-    while (ls.loaded > ls.max_loaded) {
-        var victim: ?*LazyCell = null;
-        for (ls.cells) |*lc| {
-            if (lc.cell == null or lc.tick >= keep_from) continue;
-            if (victim == null or lc.tick < victim.?.tick) victim = lc;
-        }
-        if (victim) |v| {
-            lazyUnload(v);
-            ls.loaded -= 1;
-        } else break;
-    }
-}
-
 fn lazyFreeCell(lc: *LazyCell) void {
-    lazyUnload(lc); // streaming cells are already emptied here
-    if (lc.base.len > 0) gpa.free(lc.base);
-    for (lc.updates) |u| gpa.free(u);
-    if (lc.updates.len > 0) gpa.free(lc.updates);
-    if (lc.name.len > 0) gpa.free(@constCast(lc.name));
+    if (lc.opened) |*o| o.cell.deinit();
+    if (lc.files.base.len > 0) lc.files.deinit(gpa);
+    if (lc.name.len > 0) gpa.free(lc.name);
 }
 
 // Resolve the S-101 rules dir: explicit arg, else TILE57_S101_RULES, else "" —
@@ -760,7 +544,7 @@ fn attachEmbeddedCoverage(src: *Chart) void {
         }
     }.f;
     const cov = (cell_coverage.decodeFromMetadata(a, gpa, json) catch null) orelse return drop(cov_arena);
-    if (cov.cscl == 0 and cov.cov1.len == 0) return drop(cov_arena);
+    if (cov.cscl == 0 and cov.cov1.len == 0 and !cov.cancelled) return drop(cov_arena);
     src.cell_cov = cov;
     src.coverage_arena = cov_arena;
 }
@@ -795,14 +579,14 @@ fn reportTileLost(z: u8, x: u32, y: u32, err: anyerror) void {
     note("TILE LOST z{d}/{d}/{d}: replay FAILED ({s})\n", .{ z, x, y, @errorName(err) });
 }
 
-// Parse (+ apply updates) + portray one cell into a CellBackend. Reads the bytes
+// Parse (+ apply updates) + portray one chart into a CellBackend. Reads the bytes
 // but does not take ownership. Portrayal failure is non-fatal (classify() fallback).
-fn buildCellBackend(base: []const u8, updates: []const []const u8, dir: []const u8) ?CellBackend {
-    const loaded = parseAnyCell(base, updates) orelse return null;
+fn buildCellBackend(files: source.Files, dir: []const u8) !CellBackend {
+    const loaded = try source.open(gpa, files);
     // Use the parsed cell's compilation scale (S-57 DSPM CSCL, or a native S-101
     // chart's DataCoverage display scale) — `peekScale` reads only the S-57 DSPM and
     // returns 0 for native, which would mis-band a native chart in the live compositor.
-    var cb = CellBackend{ .cell = loaded.cell, .cscl = loaded.cell.params.cscl };
+    var cb = CellBackend{ .cell = loaded.cell, .report = loaded.report, .cscl = loaded.cell.params.cscl };
     const pa = gpa.create(std.heap.ArenaAllocator) catch return cb;
     pa.* = std.heap.ArenaAllocator.init(gpa);
     cb.portray_arena = pa;
@@ -813,6 +597,7 @@ fn buildCellBackend(base: []const u8, updates: []const []const u8, dir: []const 
         cb.portrayal_plain = cp.plain;
         cb.portrayal_simplified = cp.simplified;
         cb.portrayal_lights = cp.lights;
+        cb.dangers = cp.dangers;
         cb.portrayal_national = nationalPasses(pa.allocator(), cp.national);
     } else |_| {}
     // Assemble geometry + its projection + per-feature bboxes ONCE (the baker's
@@ -834,135 +619,53 @@ fn freeCellBackend(cb: *CellBackend) void {
     }
 }
 
-fn openCell(bytes: []const u8, rules_dir: ?[]const u8) ?*Chart {
-    var cb = buildCellBackend(bytes, &.{}, resolveRulesDir(rules_dir)) orelse return null;
-    const src = gpa.create(Chart) catch {
-        freeCellBackend(&cb);
-        return null;
-    };
-    src.* = .{ .backend = .{ .cell = cb }, .data = null, .cache = std.AutoHashMap(u64, []u8).init(gpa) };
-    return src;
-}
-
-/// A single ENC cell's bytes: base .000 + its sequential .001.. update chain.
-/// Where they came from is not recorded, so a cell read out of a directory and
-/// one inflated out of a zip bake through the same path.
-pub const CellFiles = struct {
-    base: []u8,
-    updates: [][]u8,
-    pub fn deinit(self: *CellFiles) void {
-        gpa.free(self.base);
-        for (self.updates) |u| gpa.free(u);
-        gpa.free(self.updates);
-    }
-};
-
-/// The update numbers held beside the `.000` cell at `relpath`, ascending.
-/// `relpath` is resolved against `dir`, so it may name a cell in a
-/// subdirectory of it.
-///
-/// The chain does not have to start at `.001`. A re-issued base includes its
-/// earlier updates and is delivered with only the ones that follow it, so
-/// reading until the first absent extension drops every update in the set.
-/// This gathers the numbered files present. The update gate then applies the
-/// ones following the base's edition and number.
-fn updateNumbersFor(dir: std.Io.Dir, io: std.Io, relpath: []const u8) !std.ArrayList(u32) {
-    var opened: ?std.Io.Dir = null;
-    defer if (opened) |*d| d.close(io);
-    var cell_dir = dir;
-    if (std.fs.path.dirname(relpath)) |sub| {
-        opened = try dir.openDir(io, sub, .{ .iterate = true });
-        cell_dir = opened.?;
-    }
-    const bn = std.fs.path.basename(relpath);
-    const stem = bn[0 .. bn.len - 4]; // strip ".000"
-
-    var nums = std.ArrayList(u32).empty;
-    errdefer nums.deinit(gpa);
-    var it = cell_dir.iterate();
-    while (it.next(io) catch null) |ent| {
-        if (ent.kind != .file) continue;
-        if (ent.name.len != stem.len + 4) continue;
-        if (!std.mem.eql(u8, ent.name[0..stem.len], stem)) continue;
-        if (ent.name[stem.len] != '.') continue;
-        const n = std.fmt.parseInt(u32, ent.name[stem.len + 1 ..], 10) catch continue;
-        if (n == 0) continue; // the base itself
-        try nums.append(gpa, n);
-    }
-    std.mem.sort(u32, nums.items, {}, std.sort.asc(u32));
-    return nums;
-}
-
-/// Read a .000 cell + its .001.. updates from the cell's directory into gpa buffers.
-fn readCellFiles(path: []const u8) !CellFiles {
-    const threaded = try gpa.create(std.Io.Threaded);
-    threaded.* = .init(gpa, .{});
-    defer {
-        threaded.deinit();
-        gpa.destroy(threaded);
-    }
-    const io = threaded.io();
-    const dir_path = std.fs.path.dirname(path) orelse ".";
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
-    defer dir.close(io);
-
-    const bn = std.fs.path.basename(path);
-    const base = try dir.readFileAlloc(io, bn, gpa, .limited(MAX_CELL_BYTES));
-    errdefer gpa.free(base);
-    var updates = std.ArrayList([]u8).empty;
-    errdefer {
-        for (updates.items) |u| gpa.free(u);
-        updates.deinit(gpa);
-    }
-    if (bn.len > 4) {
-        const stem = bn[0 .. bn.len - 4]; // strip ".000"
-        var nums = try updateNumbersFor(dir, io, bn);
-        defer nums.deinit(gpa);
-        for (nums.items) |u| {
-            const upn = std.fmt.allocPrint(gpa, "{s}.{d:0>3}", .{ stem, u }) catch break;
-            defer gpa.free(upn);
-            const ub = dir.readFileAlloc(io, upn, gpa, .limited(MAX_CELL_BYTES)) catch break;
-            updates.append(gpa, ub) catch {
-                gpa.free(ub);
-                break;
-            };
-        }
-    }
-    return .{ .base = base, .updates = try updates.toOwnedSlice(gpa) };
-}
+/// The files of one ENC cell: a chart from a folder and one out of a zip bake
+/// through the same path.
+pub const CellFiles = source.Files;
 
 /// The most any single file an exchange set names may claim: a cell, one of its
 /// updates, an aux file it references, or the catalogue that lists them. Cells
 /// run to a few MiB, so a size past this marks a damaged or hostile set,
 /// and the point of a cap is to find that out before allocating rather than
 /// after. The zip reads and the on-disk reads share it.
-pub const MAX_CELL_BYTES: u64 = 256 << 20;
+pub const MAX_CELL_BYTES: u64 = source.max_file_bytes;
 
-/// `readCellFiles` out of a zip: the base entry plus its update chain, each
+/// `source.read` out of a zip: the base entry plus the updates beside it, each
 /// inflated on its own. Nothing is written to disk and nothing larger than one
 /// cell is held.
 pub fn readCellFromZip(io: std.Io, arc: *const zipsrc.Archive, idx: usize) !CellFiles {
     const base = try arc.readAlloc(gpa, io, idx, MAX_CELL_BYTES);
     errdefer gpa.free(base);
+    const name = try gpa.dupe(u8, std.fs.path.basename(arc.entries[idx].name));
+    errdefer gpa.free(name);
 
     const up_idx = try arc.updatesFor(gpa, idx);
     defer gpa.free(up_idx);
-    var updates = std.ArrayList([]u8).empty;
+    const updates = try gpa.alloc(source.Update, up_idx.len);
+    var n: usize = 0;
     errdefer {
-        for (updates.items) |u| gpa.free(u);
-        updates.deinit(gpa);
+        for (updates[0..n]) |u| {
+            gpa.free(u.name);
+            if (u.bytes) |b| gpa.free(b);
+        }
+        gpa.free(updates);
     }
-    // A broken update stops the chain rather than the cell: an ENC applied
-    // through update 3 is a chart, and refusing to draw it because update 4
-    // is corrupt leaves the mariner with nothing.
     for (up_idx) |ui| {
-        const ub = arc.readAlloc(gpa, io, ui, MAX_CELL_BYTES) catch break;
-        updates.append(gpa, ub) catch {
-            gpa.free(ub);
-            break;
+        const un = try gpa.dupe(u8, std.fs.path.basename(arc.entries[ui].name));
+        updates[n] = .{ .name = un, .number = source.fileNumber(un) orelse 0, .bytes = null, .fault = .unreadable };
+        n += 1;
+        // An entry with a wrong CRC does not read. The chart stays, and its
+        // report names the file.
+        updates[n - 1].bytes = arc.readAlloc(gpa, io, ui, MAX_CELL_BYTES) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ChecksumMismatch => blk: {
+                updates[n - 1].fault = .wrong_crc;
+                break :blk null;
+            },
+            else => null,
         };
     }
-    return .{ .base = base, .updates = try updates.toOwnedSlice(gpa) };
+    return .{ .name = name, .base = base, .updates = updates, .looked = source.fileNumber(name) == 0 };
 }
 
 /// The directory to write a chart's referenced files into, or null when the
@@ -997,7 +700,8 @@ fn writeAuxFromZip(io: std.Io, arc: *const zipsrc.Archive, idx: usize, out_path:
         const bytes = arc.readAlloc(a, io, si, auxfiles.max_file_bytes) catch continue;
         files.append(a, .{ .owner = stem, .name = name, .bytes = bytes }) catch continue;
     }
-    _ = auxfiles.writeDir(io, a, dst, files.items) catch {};
+    _ = auxfiles.writeDir(io, a, dst, files.items) catch |err|
+        std.debug.print("AUX LOST {s}: write FAILED ({s})\n", .{ dst, @errorName(err) });
 }
 
 /// The same, for a cell read from a directory: its referenced files are the
@@ -1023,7 +727,8 @@ fn writeAuxFromDir(io: std.Io, cell_path: []const u8, out_path: []const u8) void
         const bytes = dir.readFileAlloc(io, name, a, .limited(auxfiles.max_file_bytes)) catch continue;
         files.append(a, .{ .owner = stem, .name = name, .bytes = bytes }) catch continue;
     }
-    _ = auxfiles.writeDir(io, a, dst, files.items) catch {};
+    _ = auxfiles.writeDir(io, a, dst, files.items) catch |err|
+        std.debug.print("AUX LOST {s}: write FAILED ({s})\n", .{ dst, @errorName(err) });
 }
 
 /// Bake a SINGLE .000 cell (+ updates) to a PMTiles archive over its NATIVE band's
@@ -1036,9 +741,26 @@ fn writeAuxFromDir(io: std.Io, cell_path: []const u8, out_path: []const u8) void
 /// so the composite stitcher rebuilds the ownership partition from the baked archives
 /// without re-parsing the .000. Read it back with `decodedCoverageFromArchive`.
 pub fn bakeChartBytes(cell_path: []const u8, rules_dir: ?[]const u8) !?[]u8 {
-    var cf = try readCellFiles(cell_path);
-    defer cf.deinit();
-    return bakeCellFiles(&cf, cell_path, rules_dir);
+    return bakeChartBytesOpts(cell_path, rules_dir, .{});
+}
+
+/// The options of a bake to files.
+pub const BakeOptions = struct {
+    /// Write the text and pictures each chart references beside its archive.
+    aux: bool = true,
+    /// Write the S-57 feature-to-feature links into the tile properties:
+    /// `LNAM` (the feature's long name) and `LNAM_REFS` (the long names that
+    /// its FFPT pointers name, comma-joined), in the forms of GDAL's S-57
+    /// driver. Off by default, so the default tiles do not change.
+    feature_links: bool = false,
+};
+
+fn bakeChartBytesOpts(cell_path: []const u8, rules_dir: ?[]const u8, opts: BakeOptions) !?[]u8 {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var cf = try source.read(threaded.io(), gpa, std.Io.Dir.cwd(), cell_path, null);
+    defer cf.deinit(gpa);
+    return bakeCellFilesOpts(&cf, cell_path, rules_dir, opts);
 }
 
 /// `bakeChartBytes` for a cell ALREADY IN MEMORY. `cell_name` is the cell's
@@ -1047,6 +769,10 @@ pub fn bakeChartBytes(cell_path: []const u8, rules_dir: ?[]const u8) !?[]u8 {
 /// disk, so this is the entry point for a cell inflated straight out of an
 /// archive.
 pub fn bakeCellFiles(cf: *const CellFiles, cell_name: []const u8, rules_dir: ?[]const u8) !?[]u8 {
+    return bakeCellFilesOpts(cf, cell_name, rules_dir, .{});
+}
+
+fn bakeCellFilesOpts(cf: *const CellFiles, cell_name: []const u8, rules_dir: ?[]const u8, opts: BakeOptions) !?[]u8 {
     // Populate the read-only portrayal globals (feature catalogue + complex-linestyle table)
     // before portraying: without them, complex lines fall back to plain geometry and their S-52
     // linestyle is dropped from the tile. Idempotent; in the parallel batch path bakeChartsParallel
@@ -1057,7 +783,6 @@ pub fn bakeCellFiles(cf: *const CellFiles, cell_name: []const u8, rules_dir: ?[]
     // ownership tie-break name — matches the coverage loader.
     var cov_arena = std.heap.ArenaAllocator.init(gpa);
     defer cov_arena.deinit();
-    var coverage_json: ?[]const u8 = null;
     // Parse native-aware (S-101 or S-57): the band scale + the archive's coverage
     // sidecar both come from the real cell, so a native S-101 chart bands by its
     // DataCoverage display scale (not the S-57-misparsed cscl=0 approach default).
@@ -1065,23 +790,28 @@ pub fn bakeCellFiles(cf: *const CellFiles, cell_name: []const u8, rules_dir: ?[]
     // "source cell" badge — pass it into the tile bake below (bakeArchive borrows
     // it for cell.name), or every feature's `cell` prop bakes empty.
     const stem = std.fs.path.stem(std.fs.path.basename(cell_name));
-    var cscl: i32 = s57.peekScale(gpa, cf.base) orelse 0;
-    if (parseAnyCell(cf.base, cf.updates)) |loaded| {
-        var cell = loaded.cell;
-        defer cell.deinit();
-        cscl = cell.params.cscl;
-        const band: u8 = @backingInt(bake_enc.bandOf(cscl));
-        const cc = scene.coverage.fromCell(cov_arena.allocator(), &cell, stem, band);
-        coverage_json = scene.coverage.encodeJson(cov_arena.allocator(), cc) catch null;
-    }
+    var opened = try source.open(gpa, cf.*);
+    defer opened.cell.deinit();
+    noteReport(opened.report, stem);
+    const cscl = opened.cell.params.cscl;
+    const band: u8 = @backingInt(bake_enc.bandOf(cscl));
+    const cc = scene.coverage.fromCell(cov_arena.allocator(), &opened.cell, stem, band);
+    const side: Sidecar = .{
+        .coverage = scene.coverage.encodeJson(cov_arena.allocator(), cc) catch null,
+        .source = try opened.report.json(cov_arena.allocator()),
+        .cancelled = opened.cell.cancelled,
+    };
 
     // The cell's band window, plus the extend_min fill DOWN to z0: sub-band tiles
     // (scamin-thinned by the scene cull) let the compositor pull this cell up into
     // coarser zooms where nothing coarser covers — a harbor-only region still
     // shows land and coast at z4. No overscale above the window.
     const zr = bake_enc.bandZooms(bake_enc.bandOf(cscl));
-    const cell_in = [_]ChartInput{.{ .base = cf.base, .updates = cf.updates, .name = stem }};
-    return bakeArchive(&cell_in, resolveRulesDir(rules_dir), 0, zr.max, .mlt, true, null, null, coverage_json);
+    // As source.open: a file that did not read keeps its place.
+    const updates = try cov_arena.allocator().alloc([]const u8, cf.updates.len);
+    for (updates, cf.updates) |*b, u| b.* = u.bytes orelse "";
+    const cell_in = [_]ChartInput{.{ .base = cf.base, .updates = updates, .name = stem }};
+    return bakeArchiveOpts(&cell_in, resolveRulesDir(rules_dir), 0, zr.max, .mlt, true, opts.feature_links, null, null, side);
 }
 
 // ---- parallel batch cell-bake -------------------------------------------------
@@ -1106,7 +836,10 @@ fn bakeCellWorker(ctx: *BakeCtx) void {
     while (true) {
         const i = ctx.next.fetchAdd(1, .monotonic);
         if (i >= ctx.paths.len) return;
-        ctx.out[i] = bakeChartBytes(ctx.paths[i], ctx.rules_dir) catch null;
+        ctx.out[i] = bakeChartBytes(ctx.paths[i], ctx.rules_dir) catch |e| blk: {
+            noteLost(ctx.paths[i], e);
+            break :blk null;
+        };
     }
 }
 
@@ -1184,8 +917,7 @@ const BakeFileCtx = struct {
     /// archive, where every entry is checked against its own CRC as it
     /// inflates. Read-only once the workers start.
     crcs: std.StringHashMapUnmanaged(u32) = .empty,
-    /// Write the text and pictures each cell references beside its archive.
-    aux: bool = true,
+    opts: BakeOptions = .{},
 };
 
 fn bakeOneToFile(ctx: *BakeFileCtx, i: usize) void {
@@ -1200,18 +932,18 @@ fn bakeOneToFile(ctx: *BakeFileCtx, i: usize) void {
         if (ctx.zip) |z| {
             const idx = z.find(ctx.in_paths[i]) orelse return;
             zip_idx = idx;
-            var cf = readCellFromZip(ctx.io, z, idx) catch return;
-            defer cf.deinit();
-            break :blk (bakeCellFiles(&cf, ctx.in_paths[i], ctx.rules_dir) catch null) orelse return;
+            var cf = readCellFromZip(ctx.io, z, idx) catch |e| return noteLost(ctx.in_paths[i], e);
+            defer cf.deinit(gpa);
+            break :blk (bakeCellFilesOpts(&cf, ctx.in_paths[i], ctx.rules_dir, ctx.opts) catch |e| return noteLost(ctx.in_paths[i], e)) orelse return;
         }
-        break :blk (bakeChartBytes(ctx.in_paths[i], ctx.rules_dir) catch null) orelse return;
+        break :blk (bakeChartBytesOpts(ctx.in_paths[i], ctx.rules_dir, ctx.opts) catch |e| return noteLost(ctx.in_paths[i], e)) orelse return;
     };
     defer freeBytes(arc);
     std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = ctx.out_paths[i], .data = arc }) catch return;
     // The files this cell references, beside it — a pick report resolves
     // TXTDSC by name, so a chart without them answers "see US1EEZ3A.TXT" and
     // cannot show it.
-    if (ctx.aux) {
+    if (ctx.opts.aux) {
         if (zip_idx) |idx| {
             writeAuxFromZip(ctx.io, ctx.zip.?, idx, ctx.out_paths[i]);
         } else {
@@ -1262,10 +994,11 @@ fn bakeFileWorker(ctx: *BakeFileCtx) void {
 /// fires beside it and names the chart that finished. Race-free (warms up first; each bake is
 /// independent). Returns the count written — fewer than in_paths.len when cancelled.
 ///
-/// `aux` writes the text and pictures each cell references beside its archive
-/// (see auxDirFor for when that is possible).
-pub fn bakeChartsToFiles(io: std.Io, in_paths: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, aux: bool) usize {
-    return bakeToFiles(io, null, in_paths, out_paths, rules_dir, workers, progress, progress_ctx, label, aux);
+/// `opts.aux` writes the text and pictures each cell references beside its
+/// archive (see auxDirFor for when that is possible). `opts.feature_links`
+/// writes the S-57 feature links into the tiles (see BakeOptions).
+pub fn bakeChartsToFiles(io: std.Io, in_paths: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, opts: BakeOptions) usize {
+    return bakeToFiles(io, null, in_paths, out_paths, rules_dir, workers, progress, progress_ctx, label, opts);
 }
 
 /// `bakeChartsToFiles` reading every cell STRAIGHT OUT of `arc`: `names` are
@@ -1276,11 +1009,11 @@ pub fn bakeChartsToFiles(io: std.Io, in_paths: []const []const u8, out_paths: []
 ///
 /// A name the archive does not hold is skipped, like a cell that fails to
 /// bake: *out_baked counts what was written.
-pub fn bakeZipChartsToFiles(io: std.Io, arc: *const zipsrc.Archive, names: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, aux: bool) usize {
-    return bakeToFiles(io, arc, names, out_paths, rules_dir, workers, progress, progress_ctx, label, aux);
+pub fn bakeZipChartsToFiles(io: std.Io, arc: *const zipsrc.Archive, names: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, opts: BakeOptions) usize {
+    return bakeToFiles(io, arc, names, out_paths, rules_dir, workers, progress, progress_ctx, label, opts);
 }
 
-fn bakeToFiles(io: std.Io, zip: ?*const zipsrc.Archive, in_paths: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, aux: bool) usize {
+fn bakeToFiles(io: std.Io, zip: ?*const zipsrc.Archive, in_paths: []const []const u8, out_paths: []const []const u8, rules_dir: ?[]const u8, workers: usize, progress: BakeProgress, progress_ctx: ?*anyopaque, label: BakeLabel, opts: BakeOptions) usize {
     std.debug.assert(out_paths.len == in_paths.len);
     if (in_paths.len == 0) return 0;
     warmup();
@@ -1294,7 +1027,7 @@ fn bakeToFiles(io: std.Io, zip: ?*const zipsrc.Archive, in_paths: []const []cons
     // catalogue lookup is for the on-disk bake only.
     var crcs = if (zip == null) catalogCrcsFor(io, in_paths) else std.StringHashMapUnmanaged(u32).empty;
     defer freeCrcMap(&crcs);
-    var ctx = BakeFileCtx{ .next = std.atomic.Value(usize).init(0), .in_paths = in_paths, .out_paths = out_paths, .rules_dir = rules_dir, .zip = zip, .io = io, .ok = ok, .ms = cell_ms, .progress = progress, .progress_ctx = progress_ctx, .label = label, .done = std.atomic.Value(u32).init(0), .cancel = std.atomic.Value(bool).init(false), .aux = aux, .crcs = crcs };
+    var ctx = BakeFileCtx{ .next = std.atomic.Value(usize).init(0), .in_paths = in_paths, .out_paths = out_paths, .rules_dir = rules_dir, .zip = zip, .io = io, .ok = ok, .ms = cell_ms, .progress = progress, .progress_ctx = progress_ctx, .label = label, .done = std.atomic.Value(u32).init(0), .cancel = std.atomic.Value(bool).init(false), .opts = opts, .crcs = crcs };
     var n = @min(@max(workers, 1), in_paths.len);
     if (n > MAX_BAKE_WORKERS) n = MAX_BAKE_WORKERS;
     // The comptime lhs prunes the spawn branch on a single-threaded build (wasm).
@@ -1355,7 +1088,7 @@ fn bakeToFiles(io: std.Io, zip: ?*const zipsrc.Archive, in_paths: []const []cons
 /// parent are the two places to look. Each catalogue found is parsed once,
 /// however many cells it covers. An empty result means the set published no
 /// catalogue, which S-57 allows, and the bake proceeds unchecked as before.
-fn catalogCrcsFor(io: std.Io, in_paths: []const []const u8) std.StringHashMapUnmanaged(u32) {
+fn catalogCrcsFor(io: std.Io, in_paths: []const []const u8) source.Crcs {
     var out: std.StringHashMapUnmanaged(u32) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(gpa);
@@ -1421,11 +1154,12 @@ fn catalogVerified(io: std.Io, path: []const u8, crcs: *const std.StringHashMapU
     const dir_path = std.fs.path.dirname(path) orelse ".";
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return true;
     defer dir.close(io);
-    var nums = updateNumbersFor(dir, io, std.fs.path.basename(path)) catch return true;
-    defer nums.deinit(gpa);
-    const stem = path[0 .. path.len - 4]; // strip ".000"
-    for (nums.items) |u| {
-        const upn = std.fmt.allocPrint(gpa, "{s}.{d:0>3}", .{ stem, u }) catch return true;
+    const bn = std.fs.path.basename(path);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.name.len != bn.len or !std.mem.startsWith(u8, ent.name, bn[0 .. bn.len - 4])) continue;
+        if ((source.fileNumber(ent.name) orelse 0) == 0) continue;
+        const upn = std.fmt.allocPrint(gpa, "{s}{s}", .{ path[0 .. path.len - bn.len], ent.name }) catch return true;
         defer gpa.free(upn);
         if (!check(io, upn, crcs)) return false;
     }
@@ -1443,21 +1177,37 @@ pub fn bakeTree(io: std.Io, in_dir: []const u8, out_dir: []const u8, rules_dir: 
     var dir = try std.Io.Dir.cwd().openDir(io, in_dir, .{ .iterate = true });
     defer dir.close(io);
 
+    // The cells, and the newest update beside each. The numbers can start above
+    // .001 and can have a gap, so the walk takes each update that is there: a
+    // chart with a new update of any number is older than its input.
+    var cells = std.ArrayList([]const u8).empty;
+    var newest_update = std.StringHashMapUnmanaged(i96).empty; // by path, no extension
     var walker = try dir.walk(a);
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".000")) continue;
-        const in_path = std.fs.path.join(a, &.{ in_dir, entry.path }) catch continue;
+        if (entry.kind != .file) continue;
+        const n = source.fileNumber(entry.path) orelse continue;
+        const path = try a.dupe(u8, entry.path);
+        if (n == 0) {
+            try cells.append(a, path);
+            continue;
+        }
+        const st = dir.statFile(io, path, .{}) catch continue;
+        const slot = try newest_update.getOrPutValue(a, path[0 .. path.len - ".000".len], st.mtime.nanoseconds);
+        slot.value_ptr.* = @max(slot.value_ptr.*, st.mtime.nanoseconds);
+    }
+    for (cells.items) |cell| {
+        const in_path = std.fs.path.join(a, &.{ in_dir, cell }) catch continue;
         // Mirror the relative path, swapping .000 -> .pmtiles.
-        const rel_noext = entry.path[0 .. entry.path.len - ".000".len];
+        const rel_noext = cell[0 .. cell.len - ".000".len];
         const out_rel = std.fmt.allocPrint(a, "{s}.pmtiles", .{rel_noext}) catch continue;
         const out_path = std.fs.path.join(a, &.{ out_dir, out_rel }) catch continue;
         // Incremental: skip a cell whose mirrored archive already exists and is at least as new as
-        // its whole input — the .000 AND its update chain (.001, .002, …) — so re-baking a provider
-        // (adding a district, or dropping a new .001 update) only re-bakes what actually changed.
+        // its whole input — the .000 AND each of its updates — so re-baking a provider (adding a
+        // district, or dropping in a new update) only re-bakes what actually changed.
         if (fileModNs(io, out_path)) |out_ns| {
-            if (newestInputNs(io, in_path)) |in_ns| {
-                if (out_ns >= in_ns) continue;
+            if (fileModNs(io, in_path)) |in_ns| {
+                if (out_ns >= @max(in_ns, newest_update.get(rel_noext) orelse in_ns)) continue;
             }
         }
         if (std.fs.path.dirname(out_path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
@@ -1465,7 +1215,7 @@ pub fn bakeTree(io: std.Io, in_dir: []const u8, out_dir: []const u8, rules_dir: 
         out_paths.append(a, out_path) catch continue;
     }
     if (in_paths.items.len == 0) return 0;
-    return bakeChartsToFiles(io, in_paths.items, out_paths.items, rules_dir, workers, progress, progress_ctx, label, true);
+    return bakeChartsToFiles(io, in_paths.items, out_paths.items, rules_dir, workers, progress, progress_ctx, label, .{});
 }
 
 /// Bake a whole exchange set STILL IN ITS ARCHIVE: find the cells, name every
@@ -1553,7 +1303,7 @@ pub fn bakeZip(io: std.Io, zip_path: []const u8, out_dir: []const u8, rules_dir:
         if (!p(progress_ctx, 0, @intCast(kept.items.len))) return 0;
     }
 
-    return bakeZipChartsToFiles(io, &arc, kept.items, out_paths.items, rules_dir, workers, progress, progress_ctx, label, true);
+    return bakeZipChartsToFiles(io, &arc, kept.items, out_paths.items, rules_dir, workers, progress, progress_ctx, label, .{});
 }
 
 /// Zip entry names always use '/', whatever the platform, so these split on
@@ -1629,6 +1379,10 @@ test "the GPU atlas declares the scale its cells were baked at" {
         render.sndfrm.SYMBOL_SCALE,
         1e-12,
     );
+    // A symbol and a line of the same length in mm have the same length on the
+    // display: the widths and the line styles use the same px in one mm.
+    try std.testing.expectEqual(s101.instructions.PX_PER_MM, render.sndfrm.PX_PER_MM);
+    try std.testing.expectEqual(style.linestyle_px_per_mm, render.sndfrm.SYMBOL_SCALE * 100.0);
 }
 
 /// The file's modification time in nanoseconds, or null if it doesn't exist / can't be statted.
@@ -1639,27 +1393,6 @@ fn fileModNs(io: std.Io, path: []const u8) ?i96 {
     // of the import spent deciding what was already done.
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     return st.mtime.nanoseconds;
-}
-
-/// The NEWEST mtime across a cell's whole input: its base .000 (`in_path`) and its contiguous
-/// update chain <stem>.001, .002, … (stopping at the first gap — the same discovery readCellFiles
-/// uses to apply them). Null if the base is missing. So a freshly-dropped .001 makes the cell newer
-/// than a previously-baked archive, forcing a re-bake.
-fn newestInputNs(io: std.Io, in_path: []const u8) ?i96 {
-    var newest = fileModNs(io, in_path) orelse return null;
-    const dir = std.fs.path.dirname(in_path) orelse ".";
-    const bn = std.fs.path.basename(in_path);
-    if (bn.len > 4) {
-        const stem = bn[0 .. bn.len - 4]; // strip ".000"
-        var u: u32 = 1;
-        while (u <= 999) : (u += 1) {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const up = std.fmt.bufPrint(&buf, "{s}{s}{s}.{d:0>3}", .{ dir, std.fs.path.sep_str, stem, u }) catch break;
-            const ns = fileModNs(io, up) orelse break; // gap → the chain ends here
-            if (ns > newest) newest = ns;
-        }
-    }
-    return newest;
 }
 
 // Build the embedded-catalogue symbol + area-fill store for a view render (in `a`;
@@ -1722,8 +1455,6 @@ fn buildGpuAtlases(a: std.mem.Allocator, ratio: f64) !struct { sprites: render.g
     }
     const sym_srcs = try a.alloc(sprite.SvgSrc, embedded_assets.symbols.len);
     for (embedded_assets.symbols, 0..) |e, i| sym_srcs[i] = .{ .id = e.name, .svg = e.bytes };
-    const fill_srcs = try a.alloc(sprite.AreaFillSrc, embedded_assets.areafills.len);
-    for (embedded_assets.areafills, 0..) |e, i| fill_srcs[i] = .{ .id = e.name, .xml = e.bytes };
 
     // sprite atlas: reuse the same builder tile57_bake_sprite_mln does at the
     // SAME display ratio, so the cell rects are byte-for-byte the layout the
@@ -1734,7 +1465,7 @@ fn buildGpuAtlases(a: std.mem.Allocator, ratio: f64) !struct { sprites: render.g
     // The ppm must be the one the cells were rasterized at: render/gpu.zig
     // sizes a sprite quad as cell px x scale/ppm, so a mismatch draws every
     // symbol, sounding and linestyle brick at the ratio between the two.
-    var atlas = try sprite.spriteMlnOpts(a, sym_srcs, fill_srcs, css_data, &[_][]const u8{}, ratio, false);
+    var atlas = try sprite.spriteMlnOpts(a, sym_srcs, css_data, &[_][]const u8{}, ratio, false);
     var sprites = render.gpu.SpriteAtlas{ .width = atlas.width, .height = atlas.height, .ppm = @floatCast(sprite.mlnPpm(ratio)) };
     var cit = atlas.cells.iterator();
     while (cit.next()) |e| {
@@ -1997,7 +1728,11 @@ pub fn renderComposeView(src: *compose_mod.ComposeSource, lon: f64, lat: f64, zo
     ps.output = output;
     ps.cb = cb_table;
 
-    var vt = scene.ViewTiles.init(lon, lat, zoom, w, h, pt);
+    // The compositor serves no tile past `loop_max`, so a deeper view draws
+    // the tiles of that level larger, as Chart.renderView does for an archive.
+    const level = Chart.ViewLevel.of(zoom, src.loop_max);
+    ps.setStretch(level.stretch);
+    var vt = scene.ViewTiles.initAt(lon, lat, level.z, w, h, pt * level.stretch);
     const surf = ps.asSurface();
     try surf.beginScene(vt.z);
     while (vt.next()) |t| {
@@ -2501,7 +2236,7 @@ pub fn pmtilesMetadata(a: std.mem.Allocator, archive: []const u8) !?[]u8 {
 /// partition without re-parsing the source .000.
 pub fn decodedCoverageFromArchive(a: std.mem.Allocator, archive: []const u8) !?scene.coverage.ChartCoverage {
     const json = (try pmtilesMetadata(a, archive)) orelse return null;
-    return scene.coverage.decodeFromMetadata(a, json);
+    return scene.coverage.decodeFromMetadata(a, gpa, json);
 }
 
 /// Populate the process-global READ-ONLY registries (the S-100 feature catalogue and
@@ -2516,6 +2251,12 @@ pub fn decodedCoverageFromArchive(a: std.mem.Allocator, archive: []const u8) !?s
 /// first GPU-scene build; calling again with a new ratio rebuilds the atlas.
 pub fn warmup() void {
     catalogue.warmUp();
+    registerLinestyles();
+}
+
+/// Register the complex line styles of the embedded catalogue. The second call
+/// and each later one change nothing.
+pub fn registerLinestyles() void {
     var ls_srcs = std.ArrayList(style.LineStyleSrc).empty;
     defer ls_srcs.deinit(gpa);
     for (embedded_assets.linestyles) |e| ls_srcs.append(gpa, .{ .id = e.name, .xml = e.bytes }) catch {};
@@ -2523,6 +2264,23 @@ pub fn warmup() void {
 }
 
 // Parallel open worker: peek each cell's band + bbox and copy its bytes.
+/// The files of a chart in memory, as copies.
+fn dupeInput(in: ChartInput) !source.Files {
+    const base = try gpa.dupe(u8, in.base);
+    errdefer gpa.free(base);
+    const ups = try gpa.alloc(source.Update, in.updates.len);
+    var n: usize = 0;
+    errdefer {
+        for (ups[0..n]) |u| gpa.free(u.bytes.?);
+        gpa.free(ups);
+    }
+    for (in.updates) |u| {
+        ups[n] = .{ .bytes = try gpa.dupe(u8, u) };
+        n += 1;
+    }
+    return .{ .base = base, .updates = ups, .looked = in.updates.len > 0 };
+}
+
 const OpenWork = struct {
     inputs: []const ChartInput,
     out: []LazyCell,
@@ -2532,34 +2290,98 @@ const OpenWork = struct {
         _ = scratch; // persistent outputs go straight to `gpa`
         const c: *OpenWork = @ptrCast(@alignCast(uptr));
         const in = c.inputs[i];
-        const meta = peekAnyMeta(in.base) orelse return;
+        const meta = peekMeta(in.base) orelse return;
         const bbox = meta.bounds orelse return;
-        const base = gpa.dupe(u8, in.base) catch return;
-        var ups: [][]u8 = &.{};
-        if (in.updates.len > 0) {
-            const arr = gpa.alloc([]u8, in.updates.len) catch {
-                gpa.free(base);
-                return;
-            };
-            var k: usize = 0;
-            while (k < in.updates.len) : (k += 1) {
-                arr[k] = gpa.dupe(u8, in.updates[k]) catch {
-                    for (arr[0..k]) |u| gpa.free(u);
-                    gpa.free(arr);
-                    gpa.free(base);
-                    return;
-                };
-            }
-            ups = arr;
-        }
+        const files = dupeInput(in) catch return;
         const name = if (in.name.len > 0) (gpa.dupe(u8, in.name) catch "") else "";
-        c.out[i] = .{ .base = base, .updates = ups, .name = name, .bbox = bbox, .band = bake_enc.bandOf(meta.cscl), .cscl = meta.cscl };
+        c.out[i] = .{ .files = files, .name = name, .bbox = bbox, .band = bake_enc.bandOf(meta.cscl), .cscl = meta.cscl };
         c.ok[i] = true;
     }
 };
 
-/// The public chart handle. Open with `openBytes`/`openCharts`; release with
-/// `deinit`.
+/// Why a chart of a set is not in it.
+pub const LostError = source.Error || error{ WrongCrc, NoExtent, InvalidCell, NotInCatalogue };
+
+/// A chart of a set that did not open.
+pub const Lost = struct { file: []const u8, err: LostError };
+
+fn freeLost(l: *std.ArrayList(Lost)) void {
+    for (l.items) |x| gpa.free(x.file);
+    l.deinit(gpa);
+}
+
+fn noReader(_: ?*anyopaque, _: usize, _: *ChartBytes) callconv(.c) bool {
+    return false;
+}
+
+/// What is in an open chart, or in each chart of a set: see `Chart.report`.
+pub const SetReport = struct {
+    pub const Row = struct {
+        /// The file or the name that the chart came from, empty when unknown.
+        file: []const u8,
+        /// The dataset name with no extension.
+        name: []const u8,
+        /// Null for an archive that does not say: another program baked it, or
+        /// an older bake.
+        source: ?source.Report,
+    };
+    charts: []const Row,
+    lost: []const Lost,
+
+    /// True when each chart opened, and has each update that its files have.
+    pub fn complete(self: SetReport) bool {
+        if (self.lost.len > 0) return false;
+        for (self.charts) |c| if (!(c.source orelse return false).complete()) return false;
+        return true;
+    }
+
+    /// True when the producer withdrew one of the charts.
+    pub fn cancelled(self: SetReport) bool {
+        for (self.charts) |c| if (c.source) |r| if (r.cancelled) return true;
+        return false;
+    }
+
+    /// `{"complete":false,"charts":[{"file":"A.000","name":"A","source":{...}}],
+    /// "lost":[{"file":"B.000","text":"the chart has no feature records"}]}`. See
+    /// `source.Report.json` for the source object. `all` false leaves out the
+    /// charts that are complete and not cancelled.
+    pub fn json(self: SetReport, a: std.mem.Allocator, all: bool) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(a);
+        try out.print(a, "{{\"complete\":{},\"charts\":[", .{self.complete()});
+        var first = true;
+        for (self.charts) |c| {
+            if (!all) if (c.source) |r| if (r.complete() and !r.cancelled) continue;
+            if (!first) try out.append(a, ',');
+            first = false;
+            try out.appendSlice(a, "{\"file\":");
+            try appendJsonStr(a, &out, c.file);
+            try out.appendSlice(a, ",\"name\":");
+            try appendJsonStr(a, &out, c.name);
+            try out.appendSlice(a, ",\"source\":");
+            if (c.source) |r| {
+                const j = try r.json(a);
+                defer a.free(j);
+                try out.appendSlice(a, j);
+            } else try out.appendSlice(a, "null");
+            try out.append(a, '}');
+        }
+        try out.appendSlice(a, "],\"lost\":[");
+        for (self.lost, 0..) |l, i| {
+            if (i > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"file\":");
+            try appendJsonStr(a, &out, l.file);
+            try out.appendSlice(a, ",\"text\":");
+            try appendJsonStr(a, &out, errors.describe(l.err));
+            try out.append(a, '}');
+        }
+        try out.appendSlice(a, "]}");
+        return out.toOwnedSlice(a);
+    }
+};
+
+/// The public chart handle. Open with `openFile`/`openBytes`/`openCharts`;
+/// release with `deinit`.
 pub const Chart = struct {
     backend: Backend,
     data: ?[]u8 = null, // owned archive bytes (PMTiles backend only)
@@ -2568,9 +2390,12 @@ pub const Chart = struct {
     /// partition sidecar the bake wrote next to the archives, so a host never
     /// has to know that file exists.
     source_path: ?[]u8 = null,
-    /// Cells handed to the open that produced no chart. The open succeeds while
-    /// one cell parses, so a host reads this to tell a chart set with a gap in
-    /// it from a complete one.
+    /// The charts of a set that are not in the results: those that the open left
+    /// out, and those that a later read did not open. The open succeeds while
+    /// one chart reads, so a host reads this to tell a set with a gap in it from
+    /// a complete one. `report` gives it with the updates of each chart.
+    lost: std.ArrayList(Lost) = .empty,
+    /// The length of `lost`.
     skipped_cells: u32 = 0,
     cache: std.AutoHashMap(u64, []u8), // tile key -> MVT bytes (owned)
     cache_max: usize = 8192,
@@ -2612,25 +2437,57 @@ pub const Chart = struct {
     label_cache: render.labelcache.Cache = .{},
 
     /// Open a source from in-memory bytes. `fmt` selects the backend (`.auto`
-    /// sniffs PMTiles then S-57); `rules_dir` is the S-101 rules dir for cells
-    /// (null = TILE57_S101_RULES env, else the vendored default). Bytes are copied.
+    /// takes a PMTiles archive, or a source chart in either format); `rules_dir`
+    /// is the S-101 rules dir for cells (null = TILE57_S101_RULES env, else the
+    /// vendored default). Bytes are copied.
+    ///
+    /// Bytes have no folder, so a source chart is the base alone, and its
+    /// `report` has `looked` false. Use `openFile` for a chart with its updates,
+    /// or `openFiles` with the updates in memory.
     pub fn openBytes(bytes: []const u8, fmt: Format, rules_dir: ?[]const u8) !*Chart {
-        if (fmt == .pmtiles or fmt == .auto) {
+        if (fmt == .pmtiles or (fmt == .auto and std.mem.startsWith(u8, bytes, "PMTiles"))) {
             const copy = try gpa.dupe(u8, bytes);
-            if (openPmtiles(copy)) |src| return src; // openPmtiles freed `copy` on failure
-            if (fmt == .pmtiles) return error.InvalidArchive;
+            return openPmtiles(copy) orelse error.InvalidArchive; // it freed `copy`
         }
-        return openCell(bytes, rules_dir) orelse error.InvalidCell;
+        return openFiles(.{ .base = bytes }, rules_dir);
     }
 
-    /// Open an ENC_ROOT as a multi-cell source: cells are indexed cheaply (band +
-    /// bbox) in parallel and parsed/portrayed lazily per tile. All bytes are
-    /// copied. Errors if no cell's header parses.
+    /// Open one chart file for pictures and queries: a baked archive, or a source
+    /// chart in either format with the updates beside it. `report` says what is
+    /// not in it. A chart with no features is `error.NoFeatures`.
+    pub fn openFile(io: std.Io, path: []const u8, rules_dir: ?[]const u8) !*Chart {
+        var magic: [7]u8 = undefined;
+        const head = try std.Io.Dir.cwd().readFile(io, path, &magic);
+        if (std.mem.eql(u8, head, "PMTiles")) return openPmtilesPath(io, path);
+        var files = try source.read(io, gpa, std.Io.Dir.cwd(), path, null);
+        defer files.deinit(gpa);
+        return openFiles(files, rules_dir);
+    }
+
+    /// Open one source chart from its files in memory. The bytes are not kept.
+    pub fn openFiles(files: source.Files, rules_dir: ?[]const u8) !*Chart {
+        var cb = try buildCellBackend(files, resolveRulesDir(rules_dir));
+        noteReport(cb.report, files.name);
+        const src = gpa.create(Chart) catch {
+            freeCellBackend(&cb);
+            return error.OutOfMemory;
+        };
+        src.* = .{ .backend = .{ .cell = cb }, .data = null, .cache = std.AutoHashMap(u64, []u8).init(gpa) };
+        return src;
+    }
+
+    /// Open an ENC_ROOT as a multi-cell source for its metadata and features:
+    /// cells are indexed cheaply (band + bbox) in parallel and parsed when a call
+    /// reads them. All bytes are copied. Errors if no cell's header parses. A set
+    /// of one chart parses it here, and gives its error.
     pub fn openCharts(cells_in: []const ChartInput, rules_dir: ?[]const u8, pick_attrs: bool) !*Chart {
+        _ = rules_dir; // a set gives no pictures
         if (cells_in.len == 0) return error.NotFound;
-        const dir = resolveRulesDir(rules_dir);
-        const dir_copy = try gpa.dupe(u8, dir);
-        errdefer gpa.free(dir_copy);
+        if (cells_in.len == 1) {
+            const files = try dupeInput(cells_in[0]);
+            const lc = try soloCell(files, cells_in[0].name);
+            return newSet(&.{lc}, pick_attrs);
+        }
 
         const tmp = try gpa.alloc(LazyCell, cells_in.len);
         defer gpa.free(tmp);
@@ -2642,79 +2499,91 @@ pub const Chart = struct {
         bake_enc.parallelFor(gpa, cells_in.len, &ow, OpenWork.run);
 
         var valid: usize = 0;
-        for (ok, cells_in) |k, in| {
-            if (k) {
-                valid += 1;
-            } else {
-                note("CHART LOST {s}: cell did not parse\n", .{in.name});
-            }
-        }
+        for (ok, 0..) |k, i| if (k) {
+            tmp[valid] = tmp[i];
+            valid += 1;
+        };
         if (valid == 0) return error.InvalidCell; // cells provided, but none parsed
+        const src = try newSet(tmp[0..valid], pick_attrs);
+        errdefer src.deinit();
+        for (ok, cells_in) |k, in| if (!k) try src.addLost(in.name, error.InvalidCell);
+        return src;
+    }
 
-        const cells = gpa.alloc(LazyCell, valid) catch {
-            for (tmp, ok) |*lc, k| if (k) lazyFreeCell(lc);
-            return error.OutOfMemory;
+    /// A chart over `cells`, which it owns, and frees when it fails.
+    fn newSet(cells: []const LazyCell, pick_attrs: bool) !*Chart {
+        const own = gpa.dupe(LazyCell, cells) catch |e| {
+            for (cells) |lc| {
+                var c = lc;
+                lazyFreeCell(&c);
+            }
+            return e;
         };
-        var j: usize = 0;
-        for (tmp, ok) |lc, k| if (k) {
-            cells[j] = lc;
-            j += 1;
-        };
-
-        const src = gpa.create(Chart) catch {
-            for (cells) |*lc| lazyFreeCell(lc);
-            gpa.free(cells);
-            return error.OutOfMemory;
-        };
+        errdefer {
+            for (own) |*lc| lazyFreeCell(lc);
+            gpa.free(own);
+        }
+        const src = try gpa.create(Chart);
         src.* = .{
-            .backend = .{ .cells = .{ .cells = cells, .rules_dir = dir_copy } },
-            .skipped_cells = @intCast(cells_in.len - valid),
+            .backend = .{ .cells = .{ .cells = own } },
             .cache = std.AutoHashMap(u64, []u8).init(gpa),
             .pick_attrs = pick_attrs,
         };
         return src;
+    }
+
+    /// The one chart of a set of one, parsed. It takes `files`.
+    fn soloCell(files: source.Files, name: []const u8) !LazyCell {
+        var f = files;
+        defer f.deinit(gpa);
+        var o = try source.open(gpa, f);
+        errdefer o.cell.deinit();
+        noteReport(o.report, name);
+        const cscl = o.cell.params.cscl;
+        // A cancelled base has no extent, and `bounds` reads this box as none.
+        const bb = o.cell.bounds() orelse [4]f64{ 0, 0, 0, 0 };
+        return .{ .name = if (name.len > 0) try gpa.dupe(u8, name) else "", .bbox = bb, .band = bake_enc.bandOf(cscl), .cscl = cscl, .opened = o };
+    }
+
+    /// Puts a chart in `lost`, and says so on stderr.
+    fn addLost(self: *Chart, file: []const u8, e: LostError) !void {
+        noteLost(file, e);
+        try self.lost.ensureUnusedCapacity(gpa, 1);
+        self.lost.appendAssumeCapacity(.{ .file = try gpa.dupe(u8, file), .err = e });
+        self.skipped_cells += 1;
     }
 
     /// Open an ENC_ROOT as a streaming multi-cell source: the host supplies cheap
     /// per-cell metadata (bbox + scale) up front and a `reader` callback that
-    /// returns a cell's bytes on demand. Cell bytes are read only when a tile
-    /// needs them and freed on LRU eviction, so the host holds the working set's
-    /// bytes — not the whole ENC_ROOT. No bytes are read at open. Errors if empty.
+    /// returns a cell's bytes on demand. Cell bytes are read when a call
+    /// needs them and freed after it, so the host holds the bytes of one cell — not
+    /// the whole ENC_ROOT. No bytes are read at open. Errors if empty.
     pub fn openChartsStreaming(metas: []const ChartMeta, reader: ChartReadFn, user: ?*anyopaque, rules_dir: ?[]const u8, pick_attrs: bool) !*Chart {
+        _ = rules_dir; // a set gives no pictures
         if (metas.len == 0) return error.NotFound;
-        const dir = resolveRulesDir(rules_dir);
-        const dir_copy = try gpa.dupe(u8, dir);
-        errdefer gpa.free(dir_copy);
         const cells = try gpa.alloc(LazyCell, metas.len);
-        for (metas, 0..) |m, i| {
-            cells[i] = .{
-                .base = &.{},
-                .updates = &.{},
+        defer gpa.free(cells);
+        for (cells, metas, 0..) |*lc, m, i| {
+            lc.* = .{
                 .bbox = .{ m.west, m.south, m.east, m.north },
                 .band = bake_enc.bandOf(m.cscl),
                 .cscl = m.cscl,
-                .streaming = true,
                 .index = i,
             };
         }
-        const src = gpa.create(Chart) catch {
-            gpa.free(cells);
-            return error.OpenFailed;
-        };
-        src.* = .{
-            .backend = .{ .cells = .{ .cells = cells, .rules_dir = dir_copy, .reader = reader, .reader_user = user } },
-            .cache = std.AutoHashMap(u64, []u8).init(gpa),
-            .pick_attrs = pick_attrs,
-        };
+        const src = try newSet(cells, pick_attrs);
+        src.backend.cells.reader = reader;
+        src.backend.cells.reader_user = user;
         return src;
     }
 
-    /// Open an on-disk ENC_ROOT directory (or a single `.000` file) as a STREAMING
-    /// chart: enumerate the cells (CATALOG.031, else a `*.000` walk; single file =
-    /// one cell), peek each one's bbox + compilation scale at open, then read cell
-    /// bytes on demand for the working set (freed on LRU eviction) — the caller hands
-    /// over only a path and the engine holds only what tiles need. The chart owns the
-    /// retained Io + Dir for its lifetime (freed in deinit). Errors if no cell parses.
+    /// Open an on-disk ENC_ROOT directory (or a single `.000` file) for its
+    /// metadata and features: enumerate the cells (those of CATALOG.031, else each
+    /// `*.000`), peek each one's bbox + compilation scale at open, then read the
+    /// files of a chart when a call needs them — the caller hands over only a path.
+    /// The chart owns the retained Io + Dir for its lifetime (freed in deinit).
+    /// Errors if no cell parses. A single file is parsed here, with its updates,
+    /// and gives its own error.
     pub fn openPath(path: []const u8, rules_dir: ?[]const u8, pick_attrs: bool) !*Chart {
         const threaded = try gpa.create(std.Io.Threaded);
         errdefer gpa.destroy(threaded);
@@ -2722,9 +2591,15 @@ pub const Chart = struct {
         errdefer threaded.deinit();
         const io = threaded.io();
 
-        const single_file = !isDirIo(io, path);
-        const dir_path = if (single_file) (std.fs.path.dirname(path) orelse ".") else path;
-        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        if (!isDirIo(io, path)) {
+            const files = try source.read(io, gpa, std.Io.Dir.cwd(), path, null);
+            const lc = try soloCell(files, std.fs.path.basename(path));
+            const src = try newSet(&.{lc}, pick_attrs);
+            threaded.deinit();
+            gpa.destroy(threaded);
+            return src;
+        }
+        var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
         errdefer dir.close(io);
 
         var metas = std.ArrayList(ChartMeta).empty;
@@ -2736,17 +2611,28 @@ pub const Chart = struct {
         }
         // Cells the walk found and could not use. The open succeeds on the
         // rest, so this is what tells a host the set has a gap.
-        var skipped: u32 = 0;
-        var crcs: std.StringHashMapUnmanaged(u32) = .empty;
-        errdefer {
-            var cit = crcs.keyIterator();
-            while (cit.next()) |k| gpa.free(k.*);
-            crcs.deinit(gpa);
-        }
+        var lost = std.ArrayList(Lost).empty;
+        errdefer freeLost(&lost);
+        const add = struct {
+            fn f(l: *std.ArrayList(Lost), io_: std.Io, d: std.Io.Dir, rel: []const u8, ms: *std.ArrayList(ChartMeta), ps: *std.ArrayList([]u8), crc: ?u32) !void {
+                addPathCell(io_, d, rel, ms, ps, crc) catch |e| {
+                    if (e == error.OutOfMemory) return e;
+                    noteLost(rel, e);
+                    try l.ensureUnusedCapacity(gpa, 1);
+                    l.appendAssumeCapacity(.{ .file = try gpa.dupe(u8, rel), .err = e });
+                };
+            }
+        }.f;
+        var crcs: source.Crcs = .empty;
+        errdefer freeCrcMap(&crcs);
 
-        if (single_file) {
-            if (!try addPathCell(io, dir, std.fs.path.basename(path), &metas, &paths, null)) skipped += 1;
-        } else if (dir.readFileAlloc(io, "CATALOG.031", gpa, .limited(MAX_CELL_BYTES))) |cbytes| {
+        // The charts that the catalogue lists, in lower case: a file system can
+        // give a name in the other case.
+        var listed: std.StringHashMapUnmanaged(void) = .empty;
+        var larena = std.heap.ArenaAllocator.init(gpa);
+        defer larena.deinit();
+        const la = larena.allocator();
+        if (dir.readFileAlloc(io, "CATALOG.031", gpa, .limited(MAX_CELL_BYTES))) |cbytes| {
             defer gpa.free(cbytes);
             var carena = std.heap.ArenaAllocator.init(gpa);
             defer carena.deinit();
@@ -2760,31 +2646,40 @@ pub const Chart = struct {
                     crcs.put(gpa, key, want) catch gpa.free(key);
                 }
                 for (entries) |e| {
-                    if (e.is_cell) {
-                        if (!try addPathCell(io, dir, e.path, &metas, &paths, s57.catalogCrc(e.crcs))) skipped += 1;
-                    }
+                    if (!e.is_cell) continue;
+                    try listed.put(la, try std.ascii.allocLowerString(la, e.path), {});
+                    try add(&lost, io, dir, e.path, &metas, &paths, s57.catalogCrc(e.crcs));
                 }
             }
-        } else |_| {
-            var walker = try dir.walk(gpa);
-            defer walker.deinit();
-            while (try walker.next(io)) |entry| {
-                if (entry.kind != .file) continue;
-                if (!std.mem.endsWith(u8, entry.path, ".000")) continue;
-                if (!try addPathCell(io, dir, entry.path, &metas, &paths, null)) skipped += 1;
+        } else |_| {}
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".000")) continue;
+            if (listed.count() > 0) {
+                // The catalogue gives the charts of the set. A chart beside them
+                // is not one, and the report says so.
+                const key = try std.ascii.allocLowerString(la, entry.path);
+                std.mem.replaceScalar(u8, key, '\\', '/');
+                if (listed.contains(key)) continue;
+                noteLost(entry.path, error.NotInCatalogue);
+                try lost.ensureUnusedCapacity(gpa, 1);
+                lost.appendAssumeCapacity(.{ .file = try gpa.dupe(u8, entry.path), .err = error.NotInCatalogue });
+                continue;
             }
+            try add(&lost, io, dir, entry.path, &metas, &paths, null);
         }
-        if (metas.items.len == 0) return error.OpenFailed;
+        // One reason for one file, and the general one for more.
+        if (metas.items.len == 0) return if (lost.items.len == 1) lost.items[0].err else error.OpenFailed;
 
-        // Reuse the streaming backend with the internal file reader; the returned
-        // Chart owns the PathCtx (Io + Dir + paths) via ls.path_ctx, freed in deinit.
-        const src = try openChartsStreaming(metas.items, pathRead, null, rules_dir, pick_attrs);
+        const src = try openChartsStreaming(metas.items, noReader, null, rules_dir, pick_attrs);
         errdefer src.deinit();
-        src.skipped_cells = skipped;
         const ctx = try gpa.create(PathCtx);
         errdefer gpa.destroy(ctx);
         ctx.* = .{ .threaded = threaded, .io = io, .dir = dir, .paths = try paths.toOwnedSlice(gpa), .crcs = crcs };
-        src.backend.cells.reader_user = ctx;
+        src.lost = lost;
+        src.skipped_cells = @intCast(lost.items.len);
+        src.backend.cells.reader = null;
         src.backend.cells.path_ctx = ctx;
         return src;
     }
@@ -2889,13 +2784,13 @@ pub const Chart = struct {
             .cells => |*ls| {
                 for (ls.cells) |*lc| lazyFreeCell(lc);
                 gpa.free(ls.cells);
-                gpa.free(ls.rules_dir);
                 if (ls.path_ctx) |c| c.deinit();
             },
         }
         var it = self.cache.valueIterator();
         while (it.next()) |v| gpa.free(v.*);
         self.cache.deinit();
+        freeLost(&self.lost);
         if (self.data) |d| gpa.free(d);
         if (self.source_path) |sp| gpa.free(sp);
         if (self.data_map) |m| filemap.unmap(m);
@@ -2937,6 +2832,16 @@ pub const Chart = struct {
         }
         return switch (self.backend) {
             .cell => |*c| if (c.coverage.len > 0) c.coverage else null,
+            else => null,
+        };
+    }
+
+    /// The name of the chart when its producer withdrew it, else null. The name can
+    /// be empty.
+    fn cancelledName(self: *const Chart) ?[]const u8 {
+        if (self.cell_cov) |cc| if (cc.cancelled) return cc.name;
+        return switch (self.backend) {
+            .cell => |*c| if (c.cell.cancelled) std.fs.path.stem(c.cell.dsid.dsnm) else null,
             else => null,
         };
     }
@@ -3094,11 +2999,30 @@ pub const Chart = struct {
         }
     }
 
+    /// The tile level that a view of an archive reads, and how many times wider
+    /// than usual it draws the tiles.
+    pub const ViewLevel = struct {
+        z: u8,
+        stretch: f32,
+
+        /// The most levels between the view and its tiles: a tile of the
+        /// widest view stays below the limit of scene.ViewTiles.
+        const max_levels = 7;
+
+        pub fn of(zoom: f64, max_zoom: u8) ViewLevel {
+            const want: u8 = @intFromFloat(std.math.clamp(@round(zoom), 0, 22));
+            const over = @min(want -| max_zoom, max_levels);
+            return .{ .z = want - over, .stretch = @floatFromInt(@as(u32, 1) << @intCast(over)) };
+        }
+    };
+
     /// Render a VIEW of the chart — centre + fractional zoom + pixel size —
     /// through the native S-52 pixel path: real portrayal, vector symbols,
     /// labels + declutter over the whole canvas. Returns PNG bytes (gpa-owned;
-    /// free with freeBytes). Cell-backed sources only; a baked PMTiles source
-    /// has no portrayal to render from (bundle-sourced rendering is future work).
+    /// free with freeBytes). A cell draws from its portrayal, and an archive
+    /// from its baked tiles. A view past the deepest zoom of an archive draws
+    /// the deepest tiles larger, up to 7 zoom levels, and the symbols, the
+    /// lines, and the text keep their size.
     pub fn renderView(self: *Chart, lon: f64, lat: f64, zoom: f64, w: u32, h: u32, palette: render.resolve.PaletteId, settings: *const render.resolve.Settings, output: render.pixel.Output, cb_table: ?*const render.cb_canvas.CCanvas) ![]u8 {
         try tile.checkView(lon, lat, zoom, w, h);
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -3115,6 +3039,7 @@ pub const Chart = struct {
         ps.store = store.asStore();
         ps.output = output;
         ps.cb = cb_table;
+        ps.cancelled_chart = self.cancelledName();
 
         switch (self.backend) {
             .reader => |*rd| {
@@ -3122,7 +3047,9 @@ pub const Chart = struct {
                 // re-emit it as Surface calls. Lossy by design — the bake-time
                 // portrayal context is frozen — but the live-swappable props
                 // (danger depth, sounding composition/unit) re-evaluate here.
-                var vt = scene.ViewTiles.init(lon, lat, zoom, w, h, pt);
+                const level = ViewLevel.of(zoom, rd.header.max_zoom);
+                ps.setStretch(level.stretch);
+                var vt = scene.ViewTiles.initAt(lon, lat, level.z, w, h, pt * level.stretch);
                 const surf = ps.asSurface();
                 try surf.beginScene(vt.z);
                 while (vt.next()) |t| {
@@ -3133,14 +3060,7 @@ pub const Chart = struct {
                 return surf.endScene(gpa) catch error.TileGen;
             },
             .cell => |*cb| {
-                const one = [_]scene.CellRef{.{
-                    .cell = &cb.cell,
-                    .portrayal = cb.portrayal,
-                    .portrayal_plain = cb.portrayal_plain,
-                    .portrayal_simplified = cb.portrayal_simplified,
-                    .portrayal_lights = cb.portrayal_lights,
-                    .portrayal_national = cb.portrayal_national,
-                }};
+                const one = [_]scene.CellRef{cellRef(cb)};
                 return scene.generateView(&ps, a, gpa, &one, lon, lat, zoom, self.pick_attrs) catch error.TileGen;
             },
             // Baked tiles only: a multi-cell live view render would re-implement
@@ -3416,6 +3336,7 @@ pub const Chart = struct {
                     .portrayal_plain = cb2.portrayal_plain,
                     .portrayal_simplified = cb2.portrayal_simplified,
                     .portrayal_lights = cb2.portrayal_lights,
+                    .dangers = cb2.dangers,
                     .portrayal_national = cb2.portrayal_national,
                     .geo = cb2.geo,
                     .geo_world = cb2.geo_world,
@@ -3429,9 +3350,6 @@ pub const Chart = struct {
         _ = try surf.endScene(a);
     }
 
-    /// Cursor object-query: replay the finest tile covering (lon,lat) through a
-    /// QuerySurface and report each feature the point falls in (class + S-57
-    /// attribute JSON + source cell) via `cb`. Used for the S-52 §10.8 pick.
     /// The tiles a pick must replay: the one under the point, and every
     /// neighbour whose edge stands within `reach` tile units of it. A symbol is
     /// drawn AROUND its anchor and its mark overhangs its tile's edge, but the
@@ -3486,9 +3404,9 @@ pub const Chart = struct {
     }
 
     /// How far past a tile's edge a drawn mark can reach, in tile units: the
-    /// biggest S-52 point symbols stand under 40 reference px tall.
+    /// biggest S-52 point symbols stand under 54 reference px tall.
     fn pickReach(units_per_px: f64) f64 {
-        return 48.0 * units_per_px;
+        return 64.0 * units_per_px;
     }
 
     /// A query across several tiles answers once per feature, as the single-tile
@@ -3521,17 +3439,170 @@ pub const Chart = struct {
         }
     };
 
+    /// Cursor object-query: replay the finest tile covering (lon,lat) through a
+    /// QuerySurface and report each feature the point falls in (class + S-57
+    /// attribute JSON + source cell) via `cb`. Used for the S-52 §10.8 pick.
     pub fn queryPoint(self: *Chart, lon: f64, lat: f64, zoom: f64, cb: *const render.query.QueryCb) !void {
         try tile.checkView(lon, lat, zoom, 1, 1);
-        const t = @import("tiles").tile;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        var dedupe = PickDedupe{ .inner = cb, .alloc = a };
+        const inner_cb = dedupe.cb();
+        var qs = render.query.QuerySurface{ .qx = 0, .qy = 0, .radius = 0, .view_zoom = zoom, .cb = &inner_cb };
+        try self.replayPick(a, lon, lat, zoom, .{}, &qs);
+    }
+
+    /// One feature that the display shows at a point.
+    pub const QueryHit = struct {
+        /// The index of the feature in the records of the source cell. It is
+        /// null for a chart from an archive, which has no index.
+        feature: ?u32,
+        /// The object class acronym.
+        class: []const u8,
+        /// The attributes as a JSON object, or "".
+        attrs_json: []const u8,
+        /// The name of the source cell, or "".
+        chart_name: []const u8,
+        /// The viewing group, the drawing priority, and the display plane (1
+        /// is over the radar picture) that a view paints the feature with.
+        vg: i64 = 0,
+        display_priority: i64 = 0,
+        display_plane: i64 = 0,
+        /// The soundings that the feature draws in the tiles at the point.
+        /// `hit` tells those at the point.
+        soundings: []const render.query.Sounding = &.{},
+        /// The lines and the edges of the feature at the point.
+        parts: render.query.Parts = .{},
+    };
+
+    pub const QueryOptions = struct {
+        /// Find a feature at each scale, also past its SCAMIN.
+        ignore_scamin: bool = false,
+        /// The view is a map with the generated style, in which a tile has
+        /// 512 px. The style hides a feature by the scale at its latitude
+        /// (`style.displayDenom`). The views of this library have tiles of
+        /// 256 px, and one scale for each zoom.
+        map: bool = false,
+        /// Report what a view draws with these settings. Null reports each
+        /// variant of a feature for the settings of the bake.
+        view: ?View = null,
+    };
+
+    /// The settings of a view of one cell.
+    pub const View = struct {
+        /// The instruction stream of each feature, from the S-101 rules with
+        /// the settings.
+        streams: []const ?[]const u8,
+        /// The safety contour in metres. The hits have its lines too.
+        safety_contour: f64,
+    };
+
+    /// The features at (lon,lat), as `queryPoint` finds them, with the
+    /// identity of each. Two features with the same class and the same
+    /// attributes give two hits. The hits of an archive have no index, so
+    /// there such features give one hit, as with `queryPoint`. `arena` holds
+    /// the result.
+    pub fn queryFeatures(self: *Chart, arena: std.mem.Allocator, lon: f64, lat: f64, zoom: f64) ![]QueryHit {
+        return self.queryFeaturesWith(arena, lon, lat, zoom, .{});
+    }
+
+    /// `queryFeatures` with options.
+    pub fn queryFeaturesWith(self: *Chart, arena: std.mem.Allocator, lon: f64, lat: f64, zoom: f64, opts: QueryOptions) ![]QueryHit {
+        try tile.checkView(lon, lat, zoom, 1, 1);
+        var tmp = std.heap.ArenaAllocator.init(gpa);
+        defer tmp.deinit();
+        var list = HitList{ .arena = arena };
+        var qs = render.query.QuerySurface{
+            .qx = 0,
+            .qy = 0,
+            .radius = 0,
+            .view_zoom = zoom,
+            .ignore_scamin = opts.ignore_scamin,
+            .denom = if (opts.map) style.displayDenom(zoom, lat) else null,
+            .safety_contour = if (opts.view) |v| v.safety_contour else null,
+            .hits = .{ .ctx = &list, .feature = HitList.feature, .sounding = HitList.sounding },
+        };
+        try self.replayPick(tmp.allocator(), lon, lat, zoom, opts, &qs);
+        if (list.failed) return error.OutOfMemory;
+        return list.items.toOwnedSlice(arena);
+    }
+
+    /// The hits of `queryFeatures`, one for each feature. A feature is in the
+    /// tiles on both sides of an edge, and in each display variant.
+    const HitList = struct {
+        arena: std.mem.Allocator,
+        items: std.ArrayList(QueryHit) = .empty,
+        failed: bool = false,
+        /// The soundings of the feature `of` that no hit has yet. Each part
+        /// of a feature can hit by itself, and the soundings come first.
+        pending: std.ArrayList(render.query.Sounding) = .empty,
+        of: ?u32 = null,
+
+        fn sounding(ctx: *anyopaque, m: *const render.surface.FeatureMeta, s: render.query.Sounding) void {
+            const self: *HitList = @ptrCast(@alignCast(ctx));
+            if (m.feature == null) return;
+            if (self.of != m.feature) self.pending.clearRetainingCapacity();
+            self.of = m.feature;
+            self.pending.append(self.arena, s) catch {
+                self.failed = true;
+            };
+        }
+
+        fn attach(self: *HitList, h: *QueryHit) void {
+            if (self.pending.items.len == 0 or h.feature == null or self.of != h.feature) return;
+            h.soundings = std.mem.concat(self.arena, render.query.Sounding, &.{ h.soundings, self.pending.items }) catch {
+                self.failed = true;
+                return;
+            };
+            self.pending.clearRetainingCapacity();
+        }
+
+        fn feature(ctx: *anyopaque, m: *const render.surface.FeatureMeta, parts: render.query.Parts) void {
+            const self: *HitList = @ptrCast(@alignCast(ctx));
+            for (self.items.items) |*h| if (same(h.*, m)) {
+                h.parts = h.parts.with(parts);
+                return self.attach(h);
+            };
+            self.add(m, parts) catch {
+                self.failed = true;
+            };
+        }
+
+        fn same(h: QueryHit, m: *const render.surface.FeatureMeta) bool {
+            if (h.feature != null or m.feature != null) return h.feature == m.feature;
+            return std.mem.eql(u8, h.class, m.class) and
+                std.mem.eql(u8, h.attrs_json, m.s57_json) and
+                std.mem.eql(u8, h.chart_name, m.cell_name);
+        }
+
+        fn add(self: *HitList, m: *const render.surface.FeatureMeta, parts: render.query.Parts) !void {
+            try self.items.append(self.arena, .{
+                .feature = m.feature,
+                .class = try self.arena.dupe(u8, m.class),
+                .attrs_json = try self.arena.dupe(u8, m.s57_json),
+                .chart_name = try self.arena.dupe(u8, m.cell_name),
+                .vg = m.vg,
+                .display_priority = m.display_priority,
+                .display_plane = m.display_plane,
+                .parts = parts,
+            });
+            self.attach(&self.items.items[self.items.items.len - 1]);
+        }
+    };
+
+    /// Replays the tiles at (lon,lat) through `qs`. It sets the point, the
+    /// radius, the view zoom, and the symbols of `qs`. The caller sets the
+    /// callback.
+    fn replayPick(self: *Chart, a: std.mem.Allocator, lon: f64, lat: f64, zoom: f64, opts: QueryOptions, qs: *render.query.QuerySurface) !void {
+        const t = @import("tiles").tile;
         // Query the tile at the VIEW zoom, not the finest: its features are already
         // SCAMIN-bucketed to what's displayed, the tile exists (it's what's drawn),
         // and the pick radius (tile units) maps to a constant on-screen distance.
         const zr = self.zoomRange();
-        const zc = std.math.clamp(@round(zoom), @as(f64, @floatFromInt(@min(zr.min, t.MAX_ZOOM))), @as(f64, @floatFromInt(@min(zr.max, t.MAX_ZOOM))));
+        // A map with tiles of 512 px shows the tile of the whole zoom below.
+        const zw = if (opts.map) @floor(zoom) else @round(zoom);
+        const zc = std.math.clamp(zw, @as(f64, @floatFromInt(@min(zr.min, t.MAX_ZOOM))), @as(f64, @floatFromInt(@min(zr.max, t.MAX_ZOOM))));
         const z: u8 = @intFromFloat(zc);
         const at = t.tileAt(lon, lat, z);
         const tx = at.x;
@@ -3542,18 +3613,11 @@ pub const Chart = struct {
         // supplies only fill and stroke colours — so the day store serves every
         // pick. A store failure degrades to the anchor radius.
         const store: ?*sprite.CatalogStore = self.viewStoreFor(.day) catch null;
-        const upp = render.query.unitsPerPx(t.EXTENT, zc, zoom);
-        var dedupe = PickDedupe{ .inner = cb, .alloc = a };
-        const inner_cb = dedupe.cb();
-        var qs = render.query.QuerySurface{
-            .qx = @floatFromInt(local.x),
-            .qy = @floatFromInt(local.y),
-            .radius = PICK_RADIUS_PX * upp, // whatever the tile is stretched to
-            .view_zoom = zoom, // raw view zoom for the SCAMIN cull
-            .cb = &inner_cb,
-            .store = if (store) |st| st.asStore() else null,
-            .units_per_px = upp,
-        };
+        const upp = render.query.unitsPerPx(t.EXTENT, zc, zoom) * @as(f64, if (opts.map) 0.5 else 1);
+        qs.radius = PICK_RADIUS_PX * upp; // whatever the tile is stretched to
+        qs.view_zoom = zoom; // raw view zoom for the SCAMIN cull
+        qs.store = if (store) |st| st.asStore() else null;
+        qs.units_per_px = upp;
         const surf = qs.asSurface();
         try surf.beginScene(z);
         var slots: [4]QueryTile = undefined;
@@ -3573,14 +3637,13 @@ pub const Chart = struct {
                     scene.replayTile(a, surf, layers) catch continue;
                 },
                 .cell => |*cb2| {
-                    const one = [_]scene.CellRef{.{
+                    const one = [_]scene.CellRef{if (opts.view) |v| .{
                         .cell = &cb2.cell,
-                        .portrayal = cb2.portrayal,
-                        .portrayal_plain = cb2.portrayal_plain,
-                        .portrayal_simplified = cb2.portrayal_simplified,
-                        .portrayal_lights = cb2.portrayal_lights,
-                        .portrayal_national = cb2.portrayal_national,
-                    }};
+                        .portrayal = v.streams,
+                        .geo = cb2.geo,
+                        .geo_world = cb2.geo_world,
+                        .feat_bbox = cb2.feat_bbox,
+                    } else cellRef(cb2)};
                     scene.appendTile(surf, a, &one, z, qt.tx, qt.ty, self.pick_attrs) catch continue;
                 },
                 .cells => return,
@@ -3628,20 +3691,56 @@ pub const Chart = struct {
                 return surf.endScene(gpa) catch error.TileGen;
             },
             .cell => |*cb| {
-                const one = [_]scene.CellRef{.{
-                    .cell = &cb.cell,
-                    .portrayal = cb.portrayal,
-                    .portrayal_plain = cb.portrayal_plain,
-                    .portrayal_simplified = cb.portrayal_simplified,
-                    .portrayal_lights = cb.portrayal_lights,
-                    .portrayal_national = cb.portrayal_national,
-                }};
+                const one = [_]scene.CellRef{cellRef(cb)};
                 return scene.generateView(&as, a, gpa, &one, lon, lat, zoom, self.pick_attrs) catch error.TileGen;
             },
             // Baked tiles only: a multi-cell live view render would re-implement
             // the baker's composition — bake, then render the archive.
             .cells => return error.TileGen,
         }
+    }
+
+    fn setRow(self: *Chart, a: std.mem.Allocator, o: *const source.Opened, i: usize) !SetReport.Row {
+        const ls = &self.backend.cells;
+        return .{
+            .file = try a.dupe(u8, ls.fileOf(&ls.cells[i])),
+            .name = try a.dupe(u8, std.fs.path.stem(o.cell.dsid.dsnm)),
+            .source = try o.report.dupe(a),
+        };
+    }
+
+    /// What is in the chart: the update that it is at, each update that it lacks
+    /// and why, a cancellation, and the charts of a set that did not open. Ask it
+    /// after an open: a chart that lacks an update draws as a complete one does.
+    /// An archive has the report of its bake. A set reads each chart. The result
+    /// and its strings are in `a`, an arena.
+    pub fn report(self: *Chart, a: std.mem.Allocator) !SetReport {
+        var rows = std.ArrayList(SetReport.Row).empty;
+        switch (self.backend) {
+            .reader => |*r| try rows.append(a, .{
+                .file = if (self.source_path) |p| try a.dupe(u8, p) else "",
+                .name = if (self.cell_cov) |c| try a.dupe(u8, c.name) else "",
+                .source = try reportFromMetadata(a, r),
+            }),
+            .cell => |*cb| try rows.append(a, .{
+                .file = "",
+                .name = try a.dupe(u8, std.fs.path.stem(cb.cell.dsid.dsnm)),
+                .source = try cb.report.dupe(a),
+            }),
+            .cells => {
+                var it = SetIterator{ .chart = self };
+                while (it.next() catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null, // it is in `lost`
+                }) |o| {
+                    defer it.done();
+                    try rows.append(a, try self.setRow(a, o, it.i - 1));
+                }
+            },
+        }
+        const lost = try a.alloc(Lost, self.lost.items.len);
+        for (lost, self.lost.items) |*l, x| l.* = .{ .file = try a.dupe(u8, x.file), .err = x.err };
+        return .{ .charts = rows.items, .lost = lost };
     }
 
     /// The chart's per-cell metadata as a JSON array:
@@ -3672,40 +3771,21 @@ pub const Chart = struct {
                     .bounds = cb.cell.bounds(),
                 });
             },
-            .cells => |*ls| {
-                for (ls.cells) |*lc| {
-                    if (lc.base.len > 0) {
-                        if (peekAnyInfo(a, lc.base, lc.updates)) |ci| try infos.append(a, ci);
-                    } else if (lc.cell) |*c| {
-                        const d = c.dsid;
-                        const ext = std.fs.path.extension(d.dsnm);
-                        try infos.append(a, .{
-                            .name = d.dsnm[0 .. d.dsnm.len - ext.len],
-                            .edition = d.edtn,
-                            .update = d.updn,
-                            .issue_date = d.isdt,
-                            .agency = d.agen,
-                            .scale = c.params.cscl,
-                            .bounds = c.bounds(),
-                        });
-                    } else {
-                        // Streaming cell: read transiently (collectScaminCells pattern).
-                        const rd = ls.reader orelse continue;
-                        var cb: ChartBytes = .{};
-                        if (!rd(ls.reader_user, lc.index, &cb)) continue;
-                        defer freeCellBytes(&cb);
-                        var ups: []const []const u8 = &.{};
-                        var ups_arr: ?[][]const u8 = null;
-                        if (cb.update_count > 0 and cb.updates != null and cb.update_lens != null) {
-                            if (gpa.alloc([]const u8, cb.update_count)) |arr| {
-                                for (arr, 0..) |*u, k| u.* = cb.updates.?[k][0..cb.update_lens.?[k]];
-                                ups = arr;
-                                ups_arr = arr;
-                            } else |_| {}
-                        }
-                        defer if (ups_arr) |arr| gpa.free(arr);
-                        if (peekAnyInfo(a, cb.base[0..cb.base_len], ups)) |ci| try infos.append(a, ci);
-                    }
+            .cells => {
+                var it = SetIterator{ .chart = self };
+                while (try it.next()) |o| {
+                    defer it.done();
+                    const d = o.cell.dsid;
+                    const ext = std.fs.path.extension(d.dsnm);
+                    try infos.append(a, .{
+                        .name = try a.dupe(u8, d.dsnm[0 .. d.dsnm.len - ext.len]),
+                        .edition = try a.dupe(u8, d.edtn),
+                        .update = try a.dupe(u8, d.updn),
+                        .issue_date = try a.dupe(u8, d.isdt),
+                        .agency = d.agen,
+                        .scale = o.cell.params.cscl,
+                        .bounds = o.cell.bounds(),
+                    });
                 }
             },
         }
@@ -3734,9 +3814,14 @@ pub const Chart = struct {
     /// The chart's features for the given comma-separated object-class
     /// acronyms, as a GeoJSON FeatureCollection:
     /// geometry in lon/lat, properties = {"class": …, plus the feature's full
-    /// S-57 acronym→value attribute map}. Parsed without portrayal. Polygon
-    /// rings are emitted largest-first (exterior heuristic). Returns null when
-    /// nothing matched. gpa-owned; free with freeBytes.
+    /// S-57 acronym→value attribute map, plus the feature links in GDAL's
+    /// names: LNAM, LNAM_REFS, FFPT_RIND}. A feature with no geometry (a
+    /// collection) has a null geometry. Parsed without portrayal. Polygon
+    /// rings are emitted largest-first (exterior heuristic). The member "report"
+    /// names each chart that is not complete or is cancelled. Returns null when
+    /// nothing matched and the report names no chart: with a missing update, "no
+    /// wreck" can be wrong, so that collection is empty and has the report.
+    /// gpa-owned; free with freeBytes.
     pub fn featuresJson(self: *Chart, classes: []const u8) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -3754,41 +3839,26 @@ pub const Chart = struct {
         var out = std.ArrayList(u8).empty;
         try out.appendSlice(a, "{\"type\":\"FeatureCollection\",\"features\":[");
         var n: usize = 0;
+        var rows = std.ArrayList(SetReport.Row).empty;
         switch (self.backend) {
             .reader => return null,
-            .cell => |*cb| try appendCellGeoJson(a, &out, &cb.cell, want.items, &n),
-            .cells => |*ls| {
-                for (ls.cells) |*lc| {
-                    if (lc.cell) |*c| {
-                        try appendCellGeoJson(a, &out, c, want.items, &n);
-                    } else if (lc.base.len > 0) {
-                        var cell = s57.parseCellWithUpdates(gpa, lc.base, lc.updates) catch continue;
-                        defer cell.deinit();
-                        try appendCellGeoJson(a, &out, &cell, want.items, &n);
-                    } else {
-                        const rd = ls.reader orelse continue;
-                        var cb: ChartBytes = .{};
-                        if (!rd(ls.reader_user, lc.index, &cb)) continue;
-                        defer freeCellBytes(&cb);
-                        var ups: []const []const u8 = &.{};
-                        var ups_arr: ?[][]const u8 = null;
-                        if (cb.update_count > 0 and cb.updates != null and cb.update_lens != null) {
-                            if (gpa.alloc([]const u8, cb.update_count)) |arr| {
-                                for (arr, 0..) |*u, k| u.* = cb.updates.?[k][0..cb.update_lens.?[k]];
-                                ups = arr;
-                                ups_arr = arr;
-                            } else |_| {}
-                        }
-                        defer if (ups_arr) |arr| gpa.free(arr);
-                        var cell = s57.parseCellWithUpdates(gpa, cb.base[0..cb.base_len], ups) catch continue;
-                        defer cell.deinit();
-                        try appendCellGeoJson(a, &out, &cell, want.items, &n);
-                    }
+            .cell => |*cb| {
+                try rows.append(a, .{ .file = "", .name = std.fs.path.stem(cb.cell.dsid.dsnm), .source = cb.report });
+                try appendCellGeoJson(a, &out, &cb.cell, want.items, &n);
+            },
+            .cells => {
+                var set = SetIterator{ .chart = self };
+                while (try set.next()) |o| {
+                    defer set.done();
+                    try rows.append(a, try self.setRow(a, o, set.i - 1));
+                    try appendCellGeoJson(a, &out, &o.cell, want.items, &n);
                 }
             },
         }
-        if (n == 0) return null;
-        try out.appendSlice(a, "]}");
+        const r = SetReport{ .charts = rows.items, .lost = self.lost.items };
+        if (n == 0 and r.complete() and !r.cancelled()) return null;
+        // GeoJSON lets a collection have other members (RFC 7946 6.1).
+        try out.print(a, "],\"report\":{s}}}", .{try r.json(a, false)});
         return try gpa.dupe(u8, out.items);
     }
 
@@ -3805,7 +3875,13 @@ pub const Chart = struct {
         switch (self.backend) {
             .reader => |*r| scaminFromMetadata(r, &set),
             .cell => |*cb| collectScaminCell(&cb.cell, &set),
-            .cells => |*ls| collectScaminCells(ls, &set),
+            .cells => {
+                var it = SetIterator{ .chart = self };
+                while (try it.next()) |o| {
+                    defer it.done();
+                    collectScaminCell(&o.cell, &set);
+                }
+            },
         }
         const vals = try gpa.alloc(u32, set.count());
         var i: usize = 0;
@@ -3972,6 +4048,7 @@ pub fn renderCellView(
     var ps = render.pixel.PixelSurface.initView(a, colors, palette, settings, zoom, w, h, pt, tile.EXTENT);
     ps.store = store.asStore();
     ps.output = output;
+    if (cell.cancelled) ps.cancelled_chart = std.fs.path.stem(cell.dsid.dsnm);
 
     // Project the highlight's lon/lat (and bbox) into this view's canvas px so
     // the surface can pin the selected feature over the finished chart. The view
@@ -4021,7 +4098,14 @@ fn appendJsonStr(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !
 // water-mask consumers). Properties: class + the full S-57 attribute map.
 fn appendCellGeoJson(a: std.mem.Allocator, out: *std.ArrayList(u8), cell: *s57.Cell, want: []const []const u8, n: *usize) !void {
     for (cell.features, 0..) |f, fi| {
-        const acr = catalogue.acronymByObjl(f.objl) orelse continue;
+        // The collection classes are not in the portrayal catalogue, which
+        // has no use for them. Name them here, so a caller can read the links.
+        const acr = catalogue.acronymByObjl(f.objl) orelse switch (f.objl) {
+            400 => "C_AGGR",
+            401 => "C_ASSO",
+            402 => "C_STAC",
+            else => continue,
+        };
         var hit = false;
         for (want) |w| {
             if (std.mem.eql(u8, w, acr)) {
@@ -4032,7 +4116,11 @@ fn appendCellGeoJson(a: std.mem.Allocator, out: *std.ArrayList(u8), cell: *s57.C
         if (!hit) continue;
 
         var geom = std.ArrayList(u8).empty;
-        if (f.prim == 1) {
+        if (f.prim == 255) {
+            // A feature with no geometry (a collection: C_AGGR, C_ASSO) has a
+            // null geometry, as in GDAL's output. Its links are its content.
+            try geom.appendSlice(a, "null");
+        } else if (f.prim == 1) {
             if (f.objl == 129) {
                 const snds = cell.soundingsFor(a, f) catch continue;
                 if (snds.len == 0) continue;
@@ -4115,8 +4203,51 @@ fn appendCellGeoJson(a: std.mem.Allocator, out: *std.ArrayList(u8), cell: *s57.C
             try out.append(a, ',');
             try out.appendSlice(a, attrs[1 .. attrs.len - 1]);
         }
+        try appendFeatureLinks(a, out, f);
         try out.appendSlice(a, "}}");
     }
+}
+
+// The S-57 feature-to-feature links of `f`, in the names and forms of GDAL's
+// S-57 driver (GeoJSON output): "LNAM", the feature's own long name;
+// "LNAM_REFS", the long names that its FFPT pointers name, in record order;
+// "FFPT_RIND", the matching relationship indicators (1 master, 2 slave,
+// 3 peer). No FOID gives no LNAM, and no FFPT gives neither list. No S-57
+// attribute has one of these acronyms.
+fn appendFeatureLinks(a: std.mem.Allocator, out: *std.ArrayList(u8), f: s57.Feature) !void {
+    if (f.foid != 0) try out.print(a, ",\"LNAM\":\"{s}\"", .{&s57.lnamHex(f.foid)});
+    if (f.frefs.len == 0) return;
+    try out.appendSlice(a, ",\"LNAM_REFS\":[");
+    for (f.frefs, 0..) |r, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.print(a, "\"{s}\"", .{&s57.lnamHex(r.lnam)});
+    }
+    try out.appendSlice(a, "],\"FFPT_RIND\":[");
+    for (f.frefs, 0..) |r, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.print(a, "{d}", .{r.rind});
+    }
+    try out.append(a, ']');
+}
+
+test "appendFeatureLinks: a buoy with a link, and a feature with none" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    const k = struct {
+        fn key(fidn: u64) u64 {
+            return (@as(u64, 0x0226) << 48) | (fidn << 16) | 1;
+        }
+    }.key;
+    const refs = [_]s57.FeatureRef{ .{ .lnam = k(0x26400), .rind = 2 }, .{ .lnam = k(0x26401), .rind = 3 } };
+    const buoy = s57.Feature{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = 17, .foid = k(0x263FF), .frefs = &refs };
+    try appendFeatureLinks(a, &out, buoy);
+    try std.testing.expectEqualStrings(",\"LNAM\":\"0226000263FF0001\",\"LNAM_REFS\":[\"0226000264000001\",\"0226000264010001\"],\"FFPT_RIND\":[2,3]", out.items);
+    out.clearRetainingCapacity();
+    // The control: a light with no FFPT has its LNAM and no link keys.
+    const light = s57.Feature{ .rcnm = 100, .rcid = 2, .prim = 1, .objl = 75, .foid = k(0x26400) };
+    try appendFeatureLinks(a, &out, light);
+    try std.testing.expectEqualStrings(",\"LNAM\":\"0226000264000001\"", out.items);
 }
 
 // Collect a parsed cell's distinct SCAMIN denominators into `set`.
@@ -4134,42 +4265,74 @@ fn collectScaminCell(cell: *const s57.Cell, set: *std.AutoHashMap(u32, void)) vo
     }
 }
 
-// Scan every cell of a lazy/streaming source for SCAMIN. Loaded cells are read
-// directly; unloaded cells are parsed throwaway (NO portrayal) — resident bytes in
-// place, streamed cells read transiently via the host reader and freed — so the LRU
-// and the loaded-cell set are left untouched.
-fn collectScaminCells(ls: *LazySource, set: *std.AutoHashMap(u32, void)) void {
-    for (ls.cells) |*lc| {
-        if (lc.cell) |*c| {
-            collectScaminCell(c, set);
-            continue;
+/// Opens each chart of a set in turn, with its updates. A chart that does not
+/// open goes into `Chart.lost` and the next one follows; when none opens, the
+/// call fails with the reason of the last. A set with no result must not read as
+/// a set with no charts.
+const SetIterator = struct {
+    chart: *Chart,
+    i: usize = 0,
+    opened: usize = 0,
+    current: ?source.Opened = null, // a chart to free after its turn
+
+    fn next(self: *SetIterator) source.Error!?*source.Opened {
+        const ls = &self.chart.backend.cells;
+        var last: ?source.Error = null;
+        while (self.i < ls.cells.len) {
+            const lc = &ls.cells[self.i];
+            self.i += 1;
+            if (lc.opened) |*o| {
+                self.opened += 1;
+                return o;
+            }
+            self.current = ls.open(lc) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                last = e;
+                if (!lc.lost) {
+                    lc.lost = true;
+                    try self.chart.addLost(ls.fileOf(lc), e);
+                }
+                continue;
+            };
+            self.opened += 1;
+            if (!lc.noted) noteReport(self.current.?.report, ls.fileOf(lc));
+            lc.noted = true;
+            return &self.current.?;
         }
-        if (lc.base.len > 0) {
-            var cell = s57.parseCellWithUpdates(gpa, lc.base, lc.updates) catch continue;
-            defer cell.deinit();
-            collectScaminCell(&cell, set);
-            continue;
-        }
-        // Streaming cell with no resident bytes: read them via the host reader for
-        // this scan only, then free (the normal tile path reads them again on demand).
-        const rd = ls.reader orelse continue;
-        var cb: ChartBytes = .{};
-        if (!rd(ls.reader_user, lc.index, &cb)) continue;
-        defer freeCellBytes(&cb);
-        var ups: []const []const u8 = &.{};
-        var ups_arr: ?[][]const u8 = null;
-        if (cb.update_count > 0 and cb.updates != null and cb.update_lens != null) {
-            if (gpa.alloc([]const u8, cb.update_count)) |arr| {
-                for (arr, 0..) |*u, k| u.* = cb.updates.?[k][0..cb.update_lens.?[k]];
-                ups = arr;
-                ups_arr = arr;
-            } else |_| {}
-        }
-        defer if (ups_arr) |arr| gpa.free(arr);
-        var cell = s57.parseCellWithUpdates(gpa, cb.base[0..cb.base_len], ups) catch continue;
-        defer cell.deinit();
-        collectScaminCell(&cell, set);
+        if (self.opened == 0) if (last) |e| return e;
+        return null;
     }
+
+    /// Ends the turn of the chart that `next` gave.
+    fn done(self: *SetIterator) void {
+        if (self.current) |*o| o.cell.deinit();
+        self.current = null;
+    }
+};
+
+/// The report that the bake wrote in the metadata of an archive, or null.
+fn reportFromMetadata(a: std.mem.Allocator, r: *pmtiles.Reader) !?source.Report {
+    const meta = (r.metadataJson(gpa) catch return null) orelse return null;
+    defer meta.deinit(gpa);
+    s57.jsonlimit.check(meta.text) catch return null;
+    const Row = struct { file: []const u8, update: u32, reason: source.Reason };
+    const Wire = struct {
+        source: ?struct {
+            standard: source.Standard,
+            looked: bool,
+            applied: u32,
+            update: u32,
+            cancelled: bool,
+            missingRecords: u32,
+            unused: []const Row,
+        } = null,
+    };
+    const w = std.json.parseFromSliceLeaky(Wire, a, meta.text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    const s = w.source orelse return null;
+    const unused = try a.alloc(source.Unused, s.unused.len);
+    for (unused, s.unused) |*u, x| u.* = .{ .file = x.file, .number = x.update, .reason = x.reason };
+    return .{ .standard = s.standard, .looked = s.looked, .applied = s.applied, .update = s.update, .cancelled = s.cancelled, .missing_records = s.missingRecords, .unused = unused };
 }
 
 // Pull the distinct SCAMIN denominators from a baked archive's metadata JSON (the
@@ -4243,7 +4406,9 @@ const BakeWork = struct {
         _ = scratch; // owns persistent backends via its own arenas / `gpa`
         const c: *BakeWork = @ptrCast(@alignCast(uptr));
         const src = c.sources[i];
-        const loaded = parseAnyCell(src.base, src.updates) orelse return;
+        const files = source.Files.fromBytes(gpa, src.name, src.base, src.updates) catch return;
+        defer gpa.free(files.updates);
+        const loaded = source.open(gpa, files) catch return;
         var cell = loaded.cell;
         cell.name = src.name; // pick-report badge (borrowed for the bake call)
         const b = cell.bounds() orelse {
@@ -4254,6 +4419,7 @@ const BakeWork = struct {
         var portrayal_plain: ?[]const ?[]const u8 = null;
         var portrayal_simplified: ?[]const ?[]const u8 = null;
         var portrayal_lights: ?[]const ?[]const u8 = null;
+        var dangers: ?[]const s57.danger.Entry = null;
         var portrayal_national: []const scene.LangStreams = &.{};
         var geo: ?scene.GeoParts = null;
         var geo_world: ?scene.GeoWorld = null;
@@ -4266,6 +4432,7 @@ const BakeWork = struct {
                 portrayal_plain = cp.plain;
                 portrayal_simplified = cp.simplified;
                 portrayal_lights = cp.lights;
+                dangers = cp.dangers;
                 portrayal_national = nationalPasses(p.allocator(), cp.national);
             } else |_| {}
             // Build the geometry cache for EVERY cell, unconditionally.
@@ -4296,6 +4463,7 @@ const BakeWork = struct {
             // projection on every tile the area spans — the last per-tile projection hotspot
             // on Inland-ENC river cells (long shared coast boundaries).
             cell.drawn_boundary = scene.buildDrawnBoundary(p.allocator(), &cell) catch null;
+            cell.safety_runs = scene.buildSafetyRuns(p.allocator(), &cell) catch null;
         }
         // M_COVR coverage + scale for per-cell quilting (allocate into the cell's own
         // arena before the move, so it outlives with the backend).
@@ -4305,7 +4473,7 @@ const BakeWork = struct {
         // Sector-figure reach (exact, from the portrayal streams): buildTileMap
         // addresses the neighbouring tiles the cell's light legs/arcs cross.
         const lr = scene.collectLightReach(&cell, portrayal);
-        c.outs[i] = .{ .cell = cell, .portrayal = portrayal, .portrayal_plain = portrayal_plain, .portrayal_simplified = portrayal_simplified, .portrayal_lights = portrayal_lights, .portrayal_national = portrayal_national, .geo = geo, .geo_world = geo_world, .feat_bbox = feat_bbox, .bounds = b, .cscl = cscl, .coverage = coverage, .scamins = scamins, .light_bbox = lr.bbox, .light_range_m = lr.range_m };
+        c.outs[i] = .{ .cell = cell, .portrayal = portrayal, .portrayal_plain = portrayal_plain, .portrayal_simplified = portrayal_simplified, .portrayal_lights = portrayal_lights, .dangers = dangers, .portrayal_national = portrayal_national, .geo = geo, .geo_world = geo_world, .feat_bbox = feat_bbox, .bounds = b, .cscl = cscl, .coverage = coverage, .scamins = scamins, .light_bbox = lr.bbox, .light_range_m = lr.range_m };
         c.arenas[i] = pa;
     }
 };
@@ -4327,10 +4495,35 @@ pub fn bakeArchive(
     pick_attrs: bool,
     progress: Progress,
     user: ?*anyopaque,
-    // A single-cell composite bake passes that cell's coverage object (from
-    // `scene.coverage.encodeJson`) to embed in the archive metadata; multi-cell
-    // bakes pass null (no single coverage to carry).
     coverage_json: ?[]const u8,
+) !?[]u8 {
+    return bakeArchiveOpts(cells_in, rules_dir, minzoom, maxzoom, fmt, pick_attrs, false, progress, user, .{ .coverage = coverage_json });
+}
+
+/// What the bake of one chart writes about it in the metadata of the archive.
+const Sidecar = struct {
+    coverage: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    /// The producer withdrew the chart. Its archive is written also when it has no
+    /// tile, so that it takes the place of the archive of an earlier bake.
+    cancelled: bool = false,
+};
+
+// bakeArchive with the feature links (BakeOptions.feature_links).
+fn bakeArchiveOpts(
+    cells_in: []const ChartInput,
+    rules_dir: ?[]const u8,
+    minzoom: u8,
+    maxzoom: u8,
+    fmt: scene.TileFormat,
+    pick_attrs: bool,
+    feature_links: bool,
+    progress: Progress,
+    user: ?*anyopaque,
+    // A single-cell composite bake passes that cell's coverage object (from
+    // `scene.coverage.encodeJson`) and the report of its open to embed in the
+    // archive metadata; multi-cell bakes pass neither.
+    side: Sidecar,
 ) !?[]u8 {
     const dir = resolveRulesDir(rules_dir);
 
@@ -4345,7 +4538,7 @@ pub fn bakeArchive(
     const cbboxes = gpa.alloc([4]f64, cells_in.len) catch return error.BakeFailed;
     defer gpa.free(cbboxes);
     for (cells_in, 0..) |in, i| {
-        const m = peekAnyMeta(in.base);
+        const m = peekMeta(in.base);
         const band = bake_enc.bandOf(if (m) |mm| mm.cscl else 0);
         cbands[i] = band;
         cbboxes[i] = if (m) |mm| (mm.bounds orelse .{ 1e9, 1e9, -1e9, -1e9 }) else .{ 1e9, 1e9, -1e9, -1e9 };
@@ -4361,6 +4554,7 @@ pub fn bakeArchive(
     var baker = bake_enc.Baker.init(gpa, minzoom, maxzoom, .{ .ctx = &sw, .func = streamSink });
     baker.format = fmt;
     baker.pick_attrs = pick_attrs;
+    baker.feature_links = feature_links;
     defer baker.deinit();
 
     // Distinct SCAMIN denominators across all cells -> published in the archive
@@ -4474,7 +4668,8 @@ pub fn bakeArchive(
             } else {
                 // The bake keeps going. This line is the report: a cell absent
                 // from the archive with no word for it reads as empty ocean.
-                note("CHART LOST {s}: parse produced no cell\n", .{cells_in[ci].name});
+                // A chart that is only a cancellation has nothing to parse.
+                if (!side.cancelled) note("CHART LOST {s}: parse produced no cell\n", .{cells_in[ci].name});
             }
         }
         if (progress) |cb| if (has_work) cb(user, 0, loaded, cells_in.len, band_ord - 1, band_count, @tagName(band).ptr);
@@ -4585,8 +4780,8 @@ pub fn bakeArchive(
         band_arenas.deinit(gpa);
     }
 
-    if (sw.num_addressed == 0) return null;
-    const ub = baker.unionBounds();
+    if (sw.num_addressed == 0 and !side.cancelled) return null;
+    const ub = if (sw.num_addressed == 0) [4]f64{ 0, 0, 0, 0 } else baker.unionBounds();
     var scamin_vals = std.ArrayList(u32).empty;
     defer scamin_vals.deinit(gpa);
     {
@@ -4602,10 +4797,11 @@ pub fn bakeArchive(
     var light_reach_json: ?[]const u8 = null;
     defer if (light_reach_json) |lj| gpa.free(lj);
     if (lr_union) |u| light_reach_json = scene.coverage.encodeLightReachJson(gpa, .{ .bbox = u, .range_m = lr_range_m }) catch null;
-    const meta = try scene.metadataJson(gpa, scamin_vals.items, langs.items, coverage_json, light_reach_json);
+    const meta = try scene.metadataJson(gpa, scamin_vals.items, langs.items, side.coverage, light_reach_json, side.source);
     defer gpa.free(meta);
     return try sw.finishBytes(.{
         .metadata_json = meta,
+        .without_tiles = side.cancelled,
         .min_lon_e7 = @intFromFloat(@round(ub[0] * 1e7)),
         .min_lat_e7 = @intFromFloat(@round(ub[1] * 1e7)),
         .max_lon_e7 = @intFromFloat(@round(ub[2] * 1e7)),
@@ -4702,7 +4898,7 @@ fn inventoryRow(a: std.mem.Allocator, io: std.Io, path: []const u8, basename: []
         row.standard = if (s101.dataset.detect(raw)) .s101 else .s57;
         // A dataset states its own name in DSID. No name means the file is
         // not one, whatever its extension suggested.
-        const info = peekAnyInfo(a, raw, &.{}) orelse {
+        const info = peekAnyInfo(a, raw) orelse {
             row.standard = .none;
             row.reason = dupeZ(a, "not a chart dataset");
             return row;
@@ -4949,6 +5145,124 @@ test "a view or query with bad coordinates gives InvalidView" {
     try c.queryPoint(540, -90, -5, &cb);
     const png = try c.renderView(180, 85, 0, 64, 64, .day, &.{}, .png, null);
     freeBytes(png);
+}
+
+test "a view past the deepest zoom of an archive draws the deepest tiles larger" {
+    // One tile at z0: land in the west half, and nothing in the east half.
+    const west = [_]tiles_mvt.Point{ .{ .x = 0, .y = 0 }, .{ .x = 2048, .y = 0 }, .{ .x = 2048, .y = 4096 }, .{ .x = 0, .y = 4096 }, .{ .x = 0, .y = 0 } };
+    const layers = [_]tiles_mvt.Layer{.{ .name = "areas", .features = &.{.{
+        .geom_type = .polygon,
+        .parts = &.{&west},
+        .properties = &.{ .{ .key = "class", .value = .{ .string = "LNDARE" } }, .{ .key = "color_token", .value = .{ .string = "LANDA" } }, .{ .key = "cat", .value = .{ .int = 0 } } },
+    }} }};
+    const tile_bytes = try tiles_mvt.encode(gpa, .{ .layers = &layers });
+    defer gpa.free(tile_bytes);
+    var w = pmtiles.StreamWriter.init(gpa);
+    defer w.deinit();
+    try w.add(0, 0, 0, tile_bytes);
+    const archive = try w.finishBytes(.{});
+    defer gpa.free(archive);
+    const c = try Chart.openBytes(archive, .pmtiles, null);
+    defer c.deinit();
+
+    const at_max = try c.renderView(0, 0, 0, 64, 64, .day, &.{}, .png, null);
+    defer freeBytes(at_max);
+    const east = try c.renderView(90, 0, 0, 64, 64, .day, &.{}, .png, null);
+    defer freeBytes(east);
+    // The two views are different: the control.
+    try std.testing.expect(!std.mem.eql(u8, at_max, east));
+    // The edge of the land is at longitude 0 at each zoom, so the view keeps
+    // its picture. A view with no tile has the picture of the east half.
+    for ([_]f64{ 1, 3, 7 }) |z| {
+        const png = try c.renderView(0, 0, z, 64, 64, .day, &.{}, .png, null);
+        defer freeBytes(png);
+        try std.testing.expectEqualSlices(u8, at_max, png);
+    }
+    const past = try c.renderView(0, 0, 9, 64, 64, .day, &.{}, .png, null);
+    defer freeBytes(past);
+    try std.testing.expectEqualSlices(u8, east, past);
+}
+
+test "a view past the deepest zoom of a library draws the deepest tiles larger" {
+    // A harbor chart with one tile at z16, its deepest zoom: land in the west
+    // half, and no feature in the east half.
+    const z: u8 = 16;
+    const tx: u32 = 18840;
+    const ty: u32 = 25050;
+    const west = [_]tiles_mvt.Point{ .{ .x = 0, .y = 0 }, .{ .x = 2048, .y = 0 }, .{ .x = 2048, .y = 4096 }, .{ .x = 0, .y = 4096 }, .{ .x = 0, .y = 0 } };
+    const layers = [_]tiles_mvt.Layer{.{ .name = "areas", .features = &.{.{
+        .geom_type = .polygon,
+        .parts = &.{&west},
+        .properties = &.{ .{ .key = "class", .value = .{ .string = "LNDARE" } }, .{ .key = "color_token", .value = .{ .string = "LANDA" } }, .{ .key = "cat", .value = .{ .int = 0 } } },
+    }} }};
+    const tile_bytes = try mlt.encode(gpa, .{ .layers = &layers });
+    defer gpa.free(tile_bytes);
+    var w = pmtiles.StreamWriter.init(gpa);
+    defer w.deinit();
+    try w.add(z, tx, ty, tile_bytes);
+    const archive = try w.finishBytes(.{ .tile_type = .mlt });
+    defer gpa.free(archive);
+    var rd = try pmtiles.Reader.init(gpa, archive);
+    defer rd.deinit();
+
+    // The chart covers its tile and a margin of one tile on each side.
+    const tb = tile.tileBoundsLonLat(z, tx, ty); // [min_lon, min_lat, max_lon, max_lat]
+    const dx = tb[2] - tb[0];
+    const dy = tb[3] - tb[1];
+    const box = [4]f64{ tb[0] - dx, tb[1] - dy, tb[2] + dx, tb[3] + dy };
+    const corners = [5][2]f64{ .{ box[0], box[1] }, .{ box[2], box[1] }, .{ box[2], box[3] }, .{ box[0], box[3] }, .{ box[0], box[1] } };
+    var ring: [5]s57.LonLat = undefined;
+    for (corners, 0..) |c, i| ring[i] = .{ .lon_e7 = @intFromFloat(@round(c[0] * 1e7)), .lat_e7 = @intFromFloat(@round(c[1] * 1e7)) };
+    const cov = cell_coverage.ChartCoverage{
+        .name = "TEST",
+        .date = "20240101",
+        .cscl = 20_000,
+        .band = 0,
+        .bbox = .{ ring[0].lon_e7, ring[0].lat_e7, ring[2].lon_e7, ring[2].lat_e7 },
+        .cov1 = &.{&.{&ring}},
+    };
+    const src = (try compose_mod.ComposeSource.open(gpa, &.{.{ .reader = &rd, .cov = cov }}, null)) orelse return error.NoCoverage;
+    defer src.deinit();
+    try std.testing.expectEqual(z, src.loop_max);
+
+    // The edge of the land is on the middle meridian of the tile.
+    const lon = (tb[0] + tb[2]) / 2;
+    const lat = (tb[1] + tb[3]) / 2;
+    const at_max = try renderComposeView(src, lon, lat, 16, 64, 64, .day, &.{}, .png, null);
+    defer freeBytes(at_max);
+    const east = try renderComposeView(src, lon + dx / 4.0, lat, 16, 64, 64, .day, &.{}, .png, null);
+    defer freeBytes(east);
+    // The two views are different: the control.
+    try std.testing.expect(!std.mem.eql(u8, at_max, east));
+    // The edge stays in the middle of the view at each zoom, so the view
+    // keeps its picture. A view with no tile has the picture of the east half.
+    for ([_]f64{ 17, 19, 22 }) |zoom| {
+        const png = try renderComposeView(src, lon, lat, zoom, 64, 64, .day, &.{}, .png, null);
+        defer freeBytes(png);
+        try std.testing.expectEqualSlices(u8, at_max, png);
+    }
+}
+
+test "ViewLevel: the level and the stretch of a view" {
+    const L = Chart.ViewLevel;
+    try std.testing.expectEqual(L{ .z = 12, .stretch = 1 }, L.of(12.4, 16));
+    try std.testing.expectEqual(L{ .z = 16, .stretch = 1 }, L.of(16.4, 16));
+    try std.testing.expectEqual(L{ .z = 16, .stretch = 2 }, L.of(17, 16));
+    try std.testing.expectEqual(L{ .z = 16, .stretch = 8 }, L.of(19.2, 16));
+    try std.testing.expectEqual(L{ .z = 15, .stretch = 128 }, L.of(22, 7));
+}
+
+/// Says that a chart is not in the result, and why.
+fn noteLost(path: []const u8, e: anyerror) void {
+    note("CHART LOST {s}: {s}\n", .{ path, errors.describe(e) });
+}
+
+/// Says what a chart lacks. A complete chart prints nothing.
+fn noteReport(r: source.Report, name: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    r.print(&w, name) catch {}; // a list past the buffer is cut
+    note("{s}", .{w.buffered()});
 }
 
 /// Prints a progress or diagnostic line to stderr. A test binary prints

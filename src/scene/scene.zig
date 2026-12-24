@@ -175,6 +175,15 @@ fn isSoundingName(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "SOUNDS") or std.mem.startsWith(u8, name, "SOUNDG");
 }
 
+/// Whether the symbols have the low accuracy ring of SNDFRM04. The rule draws it also for
+/// a danger at an approximate position (QUAPOS), which the attributes do not show.
+fn hasAccuracyRing(points: []const instructions.Point) bool {
+    for (points) |p| {
+        if (std.mem.eql(u8, p.symbol, "SOUNDSC3") or std.mem.eql(u8, p.symbol, "SOUNDGC2")) return true;
+    }
+    return false;
+}
+
 /// True for a SAFCON01 depth-contour digit-glyph symbol name. DEPCNT03 calls
 /// SAFCON01 to compose a contour's value one glyph per digit, in metres only —
 /// see Surface.draw_contour_label for why the emitter drops them.
@@ -450,11 +459,22 @@ pub const CellOpts = struct {
     /// pick report in the local-first deployment); a lean bake can turn it off via the
     /// C ABI to drop the bulky `s57` payload. See encodeS57Attrs.
     pick_attrs: bool = true,
+    /// Write the feature's LNAM and LNAM_REFS (GDAL's names) as tile properties.
+    /// Off by default; see CellRef.feature_links.
+    feature_links: bool = false,
     /// Max ground-distance sector-leg length (metres) among this cell's lights
     /// (LightReach.range_m) — widens the LIGHTS feature-cull margin to the honest
     /// per-zoom reach (lightReachTiles) so a directional light's full-nominal-range
     /// leg isn't culled on the tiles it crosses. 0 = display-mm figures only.
     light_range_m: f64 = 0,
+    /// The results of the danger rules (see CellRef.dangers).
+    dangers: ?[]const s57.danger.Entry = null,
+    /// The result that the marks of this pass belong to. Null when the feature
+    /// has one pass for each setting.
+    danger: ?rs.Danger = null,
+    /// Draw only the marks that have no SCAMIN: the SCAMIN of the feature hides
+    /// the others in this tile.
+    no_scamin_only: bool = false,
     /// Isolated single-feature render (the `explore --kitty` thumbnail): portray
     /// ONLY the feature at this index, skipping every other feature in the cell.
     /// null = the normal whole-cell pass. See CellRef.only_fi.
@@ -518,6 +538,8 @@ pub const TileSurface = struct {
     // (see Surface.pick_area). One list — a note area gates on its own `scamin`
     // property like a sounding does.
     pick_areas: std.ArrayList(mvt.Feature) = .empty,
+    /// The `safety_contour` layer: lines with a FeatureMeta.safety range.
+    safety: std.ArrayList(mvt.Feature) = .empty,
     /// Current feature meta, set by beginFeature; the draw methods read it.
     cur: Meta = .{ .display_priority = 0 },
     /// Latitude (degrees) the v3 gate-zoom precomputes correct for — the
@@ -623,18 +645,25 @@ pub const TileSurface = struct {
             .display_plane = meta.display_plane,
             .display_category = meta.display_category,
             .vg = meta.vg,
+            .vg2 = meta.vg2,
+            .zone = meta.zone,
             .scamin = meta.scamin,
             .oscl = meta.oscl,
             .class = meta.class,
             .s57 = meta.s57_json,
             .cell = meta.cell_name,
+            .lnam = meta.lnam,
+            .lnam_refs = meta.lnam_refs,
             .band = meta.band,
             .masked = meta.masked,
+            .cancelled = meta.cancelled,
             .date_start = meta.date_start,
             .date_end = meta.date_end,
             .bnd = meta.bnd,
             .pts = meta.pts,
             .sect = meta.sect,
+            .safety = meta.safety,
+            .danger = meta.danger,
         };
     }
 
@@ -678,12 +707,17 @@ pub const TileSurface = struct {
         var props = std.ArrayList(mvt.Prop).empty;
         try props.append(s.a, .{ .key = "color_token", .value = .{ .string = token } });
         try props.append(s.a, .{ .key = "width_px", .value = .{ .double = width_px } });
-        const dash_str: []const u8 = switch (dash) {
-            .solid => "solid",
-            .dashed => "dashed",
-        };
-        try props.append(s.a, .{ .key = "dash", .value = .{ .string = dash_str } });
+        try props.append(s.a, .{ .key = "dash", .value = .{ .string = @tagName(dash) } });
         if (valdco) |v| try props.append(s.a, .{ .key = "valdco", .value = .{ .double = v } });
+        if (s.cur.safety) |e| {
+            // A land side has no depth, so its line has no safety_lo.
+            if (std.math.isFinite(e.lo)) try props.append(s.a, .{ .key = "safety_lo", .value = .{ .double = e.lo } });
+            try props.append(s.a, .{ .key = "safety_hi", .value = .{ .double = e.hi } });
+            if (e.valdco) |v| try props.append(s.a, .{ .key = "valdco", .value = .{ .double = v } });
+            try appendMeta(s.a, &props, s.cur);
+            try s.safety.append(s.a, .{ .geom_type = .linestring, .parts = lines, .properties = props.items });
+            return;
+        }
         try appendMeta(s.a, &props, s.cur);
         try s.linesL().append(s.a, .{ .geom_type = .linestring, .parts = lines, .properties = props.items });
     }
@@ -694,7 +728,7 @@ pub const TileSurface = struct {
         if (danger_depth) |depth| {
             // OBSTRN07/WRECKS05 picked DANGER01 (shallow) vs 02 (deep) against the
             // BAKE-TIME safety depth; normalize to DANGER01 + danger_depth/sym_deep
-            // so the style swaps live against the mariner's safety contour.
+            // so the style swaps live against the mariner's safety depth.
             try props.append(s.a, .{ .key = "symbol_name", .value = .{ .string = "DANGER01" } });
             try props.append(s.a, .{ .key = "danger_depth", .value = .{ .double = depth } });
             try props.append(s.a, .{ .key = "sym_deep", .value = .{ .string = "DANGER02" } });
@@ -793,7 +827,11 @@ pub const TileSurface = struct {
         for (text_style.national) |alt| {
             const key = try std.fmt.allocPrint(s.a, "text_{s}", .{alt.lang});
             try props.append(s.a, .{ .key = key, .value = .{ .string = alt.text } });
+            if (alt.official.len == 0) continue;
+            const rule = try std.fmt.allocPrint(s.a, "text_official_{s}", .{alt.lang});
+            try props.append(s.a, .{ .key = rule, .value = .{ .string = alt.official } });
         }
+        if (text_style.official.len > 0) try props.append(s.a, .{ .key = "text_official", .value = .{ .string = text_style.official } });
         try appendMeta(s.a, &props, s.cur);
         const parts = try s.a.alloc([]const mvt.Point, 1);
         const single = try s.a.alloc(mvt.Point, 1);
@@ -844,6 +882,7 @@ pub const TileSurface = struct {
         try augmentV3(s.a, s.areas.items, .area, s.gate_lat);
         try augmentV3(s.a, s.area_patterns.items, .area, s.gate_lat);
         try augmentV3(s.a, s.lines.items, .line, s.gate_lat);
+        try augmentV3(s.a, s.safety.items, .line, s.gate_lat);
         try augmentV3(s.a, s.points.items, .point, s.gate_lat);
         try augmentV3(s.a, s.soundings.items, .point, s.gate_lat);
         try augmentV3(s.a, s.texts.items, .text, s.gate_lat);
@@ -874,6 +913,7 @@ pub const TileSurface = struct {
         if (base_lines.items.len > 0) try layers.append(s.a, .{ .name = "lines", .features = base_lines.items });
         var ls_it = ls_split.iterator();
         while (ls_it.next()) |e| try layers.append(s.a, .{ .name = e.key_ptr.*, .features = e.value_ptr.items });
+        if (s.safety.items.len > 0) try layers.append(s.a, .{ .name = "safety_contour", .features = s.safety.items });
         if (s.points.items.len > 0) try layers.append(s.a, .{ .name = "point_symbols", .features = s.points.items });
         if (s.soundings.items.len > 0) try layers.append(s.a, .{ .name = "soundings", .features = s.soundings.items });
         if (s.texts.items.len > 0) try layers.append(s.a, .{ .name = "text", .features = s.texts.items });
@@ -934,8 +974,6 @@ const AugmentKind = enum { area, line, point, text };
 ///  - mq (int 1): present on the data-quality meta feature, under either
 ///    standard; the data-quality clause becomes an int check instead of a
 ///    string compare.
-///  - iso (int 1): present on ISODGR01 danger symbols; the isolated-danger
-///    category override stops string-comparing symbol_name per feature.
 ///  - lt (int 1): present on LIGHTS points; the point-family partition stops
 ///    string-comparing class per feature.
 ///  - ep (int): the effective DrawingPriority sort value the point layers
@@ -959,8 +997,6 @@ fn augmentV3(a: Allocator, feats: []mvt.Feature, kind: AugmentKind, gate_lat: f6
             try extra.append(a, .{ .key = "mq", .value = .{ .int = 1 } });
         switch (kind) {
             .point => {
-                if (propString(f.properties, "symbol_name")) |sn| if (std.mem.eql(u8, sn, "ISODGR01"))
-                    try extra.append(a, .{ .key = "iso", .value = .{ .int = 1 } });
                 if (std.mem.eql(u8, class, "LIGHTS"))
                     try extra.append(a, .{ .key = "lt", .value = .{ .int = 1 } });
                 const danger = std.mem.eql(u8, class, "OBSTRN") or
@@ -1040,8 +1076,11 @@ pub fn soundingScamin(cscl: i32) i64 {
 /// SY(INFORM01) "additional information available" marker? True when it has a
 /// non-blank INFORM/NINFOM (textual note) or TXTDSC/NTXTDS/PICREP (referenced
 /// text/picture file). Mirrors Go hasAdditionalInfo (TrimSpace != "").
+/// The INFORM of a virtual AIS aid does not count: it repeats the class name.
 fn hasAdditionalInfo(f: s57.Feature) bool {
+    const virtual_aid = adapter.virtualAidType(f) != null;
     for (f.attrs) |at| {
+        if (virtual_aid and at.code == s57.ATTR_INFORM) continue;
         const acr = catalogue.attrAcronym(at.code) orelse continue;
         const is_info = std.mem.eql(u8, acr, "INFORM") or std.mem.eql(u8, acr, "NINFOM") or
             std.mem.eql(u8, acr, "TXTDSC") or std.mem.eql(u8, acr, "NTXTDS") or
@@ -1097,8 +1136,10 @@ pub const VECTOR_LAYERS = mvt.VECTOR_LAYERS;
 /// `light_reach_json` (see `coverage.encodeLightReachJson`), when non-null, is the
 /// cell's sector-figure reach summary spliced under a "light_reach" key so the
 /// compositor can widen its tile addressing without re-portraying the cell.
+/// `source_json` (see `s101.source.Report.json`), when non-null, says which
+/// updates are in the chart, under a "source" key.
 /// Caller owns the returned bytes (allocated in `a`).
-pub fn metadataJson(a: Allocator, scamin: []const u32, languages: []const []const u8, coverage_json: ?[]const u8, light_reach_json: ?[]const u8) ![]const u8 {
+pub fn metadataJson(a: Allocator, scamin: []const u32, languages: []const []const u8, coverage_json: ?[]const u8, light_reach_json: ?[]const u8, source_json: ?[]const u8) ![]const u8 {
     var b = std.ArrayList(u8).empty;
     try b.appendSlice(a, "{\"name\":\"chartplotter\",\"format\":\"pbf\",\"vector_layers\":[");
     for (VECTOR_LAYERS, 0..) |name, i| {
@@ -1135,6 +1176,10 @@ pub fn metadataJson(a: Allocator, scamin: []const u32, languages: []const []cons
         try b.appendSlice(a, ",\"light_reach\":");
         try b.appendSlice(a, lj);
     }
+    if (source_json) |sj| {
+        try b.appendSlice(a, ",\"source\":");
+        try b.appendSlice(a, sj);
+    }
     try b.append(a, '}');
     return b.toOwnedSlice(a);
 }
@@ -1159,7 +1204,12 @@ const Meta = struct {
     // Source ENC cell name (the pick report's "source cell" badge). "" = omitted
     // (unknown cell name, or pick attributes disabled). From s57.Cell.name.
     cell: []const u8 = "",
+    // The S-57 feature-to-feature links (CellOpts.feature_links): the LNAM and
+    // the comma-joined LNAM_REFS. "" = omitted.
+    lnam: []const u8 = "",
+    lnam_refs: []const u8 = "",
     band: u8 = 0, // NOAA band rank (0 finest … 5 coarsest)
+    cancelled: bool = false, // the stripes over a chart that its producer withdrew
     masked: bool = false, // S-52 §8.6.2 suppressed boundary piece (meta-bounds view only)
     date_start: []const u8 = "",
     date_end: []const u8 = "",
@@ -1172,7 +1222,62 @@ const Meta = struct {
     /// Sector-leg length (S-52 §12.2.4): 2 = length-independent, 0/1 = the
     /// 25 mm / full-length pass; the client's sectorFilter keys off it.
     sect: i64 = 2,
+    safety: ?rs.SafetyEdge = null, // the range of a safety contour line
+    danger: ?rs.Danger = null, // the result of the danger rules that the marks belong to
+    zone: ?rs.ZoneRange = null, // the depth range of a data-quality zone
+    vg2: i64 = 0, // the second viewing group of a symbol (0 = none)
 };
+
+/// An S-101 truncated date as the digits MMDD (yearly) or YYYYMMDD. A date with
+/// no day or no month is the first day of its range, or the last with `last`:
+/// "----10--" as an end is "1031", so the whole month is in the range.
+fn completeDate(a: Allocator, date: []const u8, last: bool) ![]const u8 {
+    const digits = std.mem.trim(u8, date, "-");
+    const full: usize = if (std.mem.startsWith(u8, date, "--")) 4 else 8;
+    if (digits.len == 0 or digits.len >= full) return digits;
+    const rest: []const u8 = if (last) "1231" else "0101";
+    if (full - digits.len > rest.len) return digits;
+    return std.mem.concat(a, u8, &.{ digits, rest[rest.len - (full - digits.len) ..] });
+}
+
+test "completeDate gives the first or the last day of a date with no day" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = [_]struct { date: []const u8, first: []const u8, last: []const u8 }{
+        .{ .date = "----04--", .first = "0401", .last = "0431" },
+        .{ .date = "----0415", .first = "0415", .last = "0415" },
+        .{ .date = "202704--", .first = "20270401", .last = "20270431" },
+        .{ .date = "2027----", .first = "20270101", .last = "20271231" },
+        .{ .date = "20270401", .first = "20270401", .last = "20270401" },
+        .{ .date = "", .first = "", .last = "" },
+    };
+    for (rows) |r| {
+        try std.testing.expectEqualStrings(r.first, try completeDate(arena.allocator(), r.date, false));
+        try std.testing.expectEqualStrings(r.last, try completeDate(arena.allocator(), r.date, true));
+    }
+}
+
+test "appendMeta gives the dates of an object, and none for a range with no order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var props = std.ArrayList(mvt.Prop).empty;
+    try appendMeta(a, &props, .{ .display_priority = 0, .date_start = "----04--", .date_end = "----10--" });
+    var seen: usize = 0;
+    for (props.items) |p| {
+        if (std.mem.eql(u8, p.key, "date_recurring")) seen += @intCast(p.value.int);
+        if (std.mem.eql(u8, p.key, "date_start")) try std.testing.expectEqualStrings("0401", p.value.string);
+        if (std.mem.eql(u8, p.key, "date_end")) {
+            try std.testing.expectEqualStrings("1031", p.value.string);
+            seen += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+
+    props.clearRetainingCapacity();
+    try appendMeta(a, &props, .{ .display_priority = 0, .date_start = "----0401", .date_end = "20271031" });
+    for (props.items) |p| try std.testing.expect(!std.mem.startsWith(u8, p.key, "date_"));
+}
 
 /// Append the shared metadata tags: S-52 draw priority + display category + band
 /// (always), the object-class acronym (data-quality/meta/light filters), the SCAMIN
@@ -1231,6 +1336,18 @@ fn stripNameTag(text: []const u8) []const u8 {
     return text;
 }
 
+/// The text that a label shows, from the decoded text of its instruction and
+/// the class of its feature. The setting `official_text` of the mariner shows the
+/// text of the instruction in its place (rs.labelText).
+pub fn labelText(a: Allocator, class: []const u8, text: []const u8) ![]const u8 {
+    return expandSeabedText(a, class, stripNameTag(text));
+}
+
+/// TextStyle.official for the label `label` of the instruction text `rule`.
+fn officialText(label: []const u8, rule: []const u8) []const u8 {
+    return if (std.mem.eql(u8, label, rule)) "" else rule;
+}
+
 /// Build the TextStyle for one parsed label, applying the label-tier resolver
 /// (render.labeltier): a geographic-name class (city, bay, point…) is sized and
 /// weighted by its S-57 class + SCAMIN + category, so a major place reads bolder
@@ -1251,7 +1368,9 @@ fn textStyleFor(t: instructions.Text, f: s57.Feature, fmeta: rs.FeatureMeta) rs.
         (if (f.attrFloat(cc)) |x| numcast.toInt(i64, x) else null)
     else
         null;
-    if (render.labeltier.resolve(fmeta.class, fmeta.scamin, cat)) |tier| {
+    // The scale minimum of the producer ranks a name. fmeta has the one of
+    // effScamin, which a bake raises to the floor of the band of the chart.
+    if (render.labeltier.resolve(fmeta.class, featureScamin(f), cat)) |tier| {
         size = tier.size_px;
         weight = tier.weight;
         slant = tier.slant;
@@ -1282,7 +1401,8 @@ fn nationalTexts(a: Allocator, class: []const u8, passes: []const ParsedLang, ti
         if (ti >= p.texts.len) continue;
         const nt = p.texts[ti].text;
         if (std.mem.eql(u8, nt, base_text)) continue;
-        try out.append(a, .{ .lang = p.lang, .text = try expandSeabedText(a, class, stripNameTag(nt)) });
+        const label = try labelText(a, class, nt);
+        try out.append(a, .{ .lang = p.lang, .text = label, .official = officialText(label, nt) });
     }
     return out.items;
 }
@@ -1415,10 +1535,27 @@ fn appendMeta(a: Allocator, props: *std.ArrayList(mvt.Prop), m: Meta) !void {
     // Raw viewing group (§14.5): emitted only when the feature has a banded draw VG,
     // so undated/unbanded features keep their tile footprint unchanged.
     if (m.vg != 0) try props.append(a, .{ .key = "vg", .value = .{ .int = m.vg } });
+    // An unknown result has no tag, as in a tile that is older than the tag.
+    if (m.danger) |d| if (d.kind != .unknown) {
+        try props.append(a, .{ .key = "danger", .value = .{ .int = @backingInt(d.kind) } });
+        if (d.kind != .fixed) {
+            try props.append(a, .{ .key = "danger_lo", .value = .{ .double = d.depth } });
+            if (std.math.isFinite(d.water)) try props.append(a, .{ .key = "danger_hi", .value = .{ .double = d.water } });
+            if (d.deep) |deep| try props.append(a, .{ .key = "danger_deep", .value = .{ .int = @intFromBool(deep) } });
+        }
+    };
+    if (m.vg2 != 0) try props.append(a, .{ .key = "vg2", .value = .{ .int = m.vg2 } });
+    // A side with no limit has no property.
+    if (m.zone) |r| {
+        if (std.math.isFinite(r.lo)) try props.append(a, .{ .key = "zone_lo", .value = .{ .double = r.lo } });
+        if (std.math.isFinite(r.hi)) try props.append(a, .{ .key = "zone_hi", .value = .{ .double = r.hi } });
+    }
     try props.append(a, .{ .key = "band", .value = .{ .int = m.band } });
     if (m.class.len > 0) try props.append(a, .{ .key = "class", .value = .{ .string = m.class } });
     if (m.s57.len > 0) try props.append(a, .{ .key = "s57", .value = .{ .string = m.s57 } });
     if (m.cell.len > 0) try props.append(a, .{ .key = "cell", .value = .{ .string = m.cell } });
+    if (m.lnam.len > 0) try props.append(a, .{ .key = "LNAM", .value = .{ .string = m.lnam } });
+    if (m.lnam_refs.len > 0) try props.append(a, .{ .key = "LNAM_REFS", .value = .{ .string = m.lnam_refs } });
     if (m.scamin) |sc| try props.append(a, .{ .key = "scamin", .value = .{ .int = sc } });
     // bnd/pts are emitted only for the style-variant passes (0/1); the common case
     // (2) is left off so the client coalesces to 2 (always shown) — keeping every
@@ -1429,14 +1566,19 @@ fn appendMeta(a: Allocator, props: *std.ArrayList(mvt.Prop), m: Meta) !void {
     // §8.6.2-suppressed boundary piece — present only on the meta-bounds extras,
     // so every normally-drawn feature's tile footprint is unchanged.
     if (m.masked) try props.append(a, .{ .key = "masked", .value = .{ .int = 1 } });
-    // Date-dependent display (S-52 §10.4.1.1): recurring iff a "--" month-day prefix,
-    // stripped so the client compares MMDD (recurring) / YYYYMMDD (fixed).
-    if (m.date_start.len > 0 or m.date_end.len > 0) {
-        const recurring: i64 = if (std.mem.startsWith(u8, m.date_start, "--") or
-            std.mem.startsWith(u8, m.date_end, "--")) 1 else 0;
+    if (m.cancelled) try props.append(a, .{ .key = "cancelled", .value = .{ .int = 1 } });
+    // Date-dependent display (S-52 §10.4.1.1): recurring iff a "--" month-day prefix.
+    // The client compares MMDD (recurring) / YYYYMMDD (fixed) as text, so each date is
+    // complete (completeDate).
+    // A range from a yearly date to a full date has no order, so it gives no dates.
+    const start_yearly = std.mem.startsWith(u8, m.date_start, "--");
+    const end_yearly = std.mem.startsWith(u8, m.date_end, "--");
+    const mixed = m.date_start.len > 0 and m.date_end.len > 0 and start_yearly != end_yearly;
+    if (!mixed and (m.date_start.len > 0 or m.date_end.len > 0)) {
+        const recurring: i64 = if (start_yearly or end_yearly) 1 else 0;
         try props.append(a, .{ .key = "date_recurring", .value = .{ .int = recurring } });
-        const ds = std.mem.trimStart(u8, m.date_start, "-");
-        const de = std.mem.trimStart(u8, m.date_end, "-");
+        const ds = try completeDate(a, m.date_start, false);
+        const de = try completeDate(a, m.date_end, true);
         if (ds.len > 0) try props.append(a, .{ .key = "date_start", .value = .{ .string = ds } });
         if (de.len > 0) try props.append(a, .{ .key = "date_end", .value = .{ .string = de } });
     }
@@ -1516,7 +1658,8 @@ pub fn buildFeatBBox(a: Allocator, cell: *const s57.Cell, geo: ?GeoParts) ![]?[4
     return out;
 }
 
-/// Per-feature area representative (label) point cache, indexed by feature index —
+/// Per-feature anchor cache: the representative (label) point of an area, and the
+/// middle of a line (featureAnchor), indexed by feature index —
 /// stored on the cell (cell.label_cache) and reused by the per-tile emit. The pole-
 /// of-inaccessibility (polylabel) search depends only on the feature's full geometry
 /// (tile-invariant), so computing it ONCE per cell removes the per-tile recompute that
@@ -1532,8 +1675,7 @@ pub fn buildLabelCache(a: Allocator, cell: *const s57.Cell, geo: ?GeoParts, stre
     var tmp = std.heap.ArenaAllocator.init(a);
     defer tmp.deinit();
     for (cell.features, 0..) |f, i| {
-        // Polylabel (areaRepresentativePoint) is AREA-only — lines anchor at their mid-vertex.
-        if (f.prim != 3) continue;
+        if (f.prim != 2 and f.prim != 3) continue;
         const stream: ?[]const u8 = if (i < ss.len) ss[i] else null;
         // Cache exactly the areas whose per-tile emit anchors something at the representative
         // point. A plain fill/boundary area — the vast majority (DEPARE, LNDARE, SBDARE, DEPCNT,
@@ -1542,22 +1684,17 @@ pub fn buildLabelCache(a: Allocator, cell: *const s57.Cell, geo: ?GeoParts, stre
         // point is only ever spurious, never missing — labelPoint (which recomputes the SAME
         // search from the SAME geometry on a miss) stays byte-identical either way:
         //   • hasAdditionalInfo -> the §10.6.1.1 INFORM01 marker (stream-independent),
-        //   • an unmapped S-57 area -> the QUESMRK1 "?" fallback. It carries a NULL/errored
-        //     portrayal stream yet still runs featureAnchor for EVERY tile the polygon spans —
-        //     the per-tile pole-of-inaccessibility search that dominated Inland-ENC bakes (objl
-        //     17000+ area classes with no S-101 mapping, huge river/fairway polygons). Mirror the
-        //     emit-side QUESMRK1 guard exactly so this leaves the live path only when that fires.
         //   • a portrayed area placing a centred label (TextInstruction) or symbol
-        //     (PointInstruction).
-        const unmapped_qmark = !cell.native and f.objl != s57.OBJL_TOPMAR and adapter.resolveClass(f) == null;
+        //     (PointInstruction). An object with no S-101 class has one too, from
+        //     portray's unmapped.zig.
         const places_symbol = if (stream) |s|
             std.mem.indexOf(u8, s, "TextInstruction:") != null or
                 std.mem.indexOf(u8, s, "PointInstruction:") != null
         else
             false;
-        if (!hasAdditionalInfo(f) and !unmapped_qmark and !places_symbol) continue;
+        if (!hasAdditionalInfo(f) and !places_symbol) continue;
         const parts = featureParts(tmp.allocator(), cell.*, geo, i, f) catch continue;
-        out[i] = s57.areaRepresentativePoint(tmp.allocator(), parts);
+        out[i] = if (f.prim == 2) lineMiddle(parts) else s57.areaRepresentativePoint(tmp.allocator(), parts);
         _ = tmp.reset(.retain_capacity);
     }
     return out;
@@ -1660,70 +1797,115 @@ fn labelPoint(a: Allocator, cell: s57.Cell, fi: usize, geo_parts: [][]s57.LonLat
 }
 
 /// Anchor for a centred label / point symbol / info marker on a line or area
-/// feature, mirroring the oracle's textAnchor (build.go:145-162): a LINE anchors
-/// at the MIDDLE VERTEX of its flat FSPT-order coordinate chain (g.line[len/2]);
-/// an AREA at its representative pole-of-inaccessibility point (labelPoint). A
-/// point feature anchors at its node and never reaches here. `geo_parts` is the
-/// assembled line/area geometry. The line case indexes the concatenation of the
-/// parts: lineGeometryParts splits only at genuine discontinuities (where no node
-/// is shared), so the total vertex count and ordering match the oracle's single
-/// constructLineStringGeometry sequence. A line is never polylabelled like an
-/// area: that drifts its label/symbol off the line.
+/// feature: a LINE anchors at the middle of its length, an AREA at its
+/// representative pole-of-inaccessibility point (labelPoint). A point feature
+/// anchors at its node and never reaches here. `geo_parts` is the assembled
+/// line/area geometry. A line is never polylabelled like an area: that drifts
+/// its label/symbol off the line.
 fn featureAnchor(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, geo_parts: [][]s57.LonLat) ?s57.LonLat {
-    if (f.prim == 2) return lineMidVertex(geo_parts);
+    if (f.prim == 2) {
+        // The projection of each vertex of a long line is work for each tile.
+        if (cell.label_cache) |lc| if (fi < lc.len) if (lc[fi]) |p| return p;
+        return lineMiddle(geo_parts);
+    }
     return labelPoint(a, cell, fi, geo_parts);
 }
 
-/// The middle vertex of a line's flat FSPT-order coordinate chain — the oracle's
-/// textAnchor line case, g.line[len/2]. `geo_parts` is that chain split only at
-/// genuine discontinuities (no node is shared across a split), so the concatenated
-/// vertex count + ordering match the oracle's single constructLineStringGeometry
-/// sequence; walk the parts to the global middle index.
-fn lineMidVertex(geo_parts: [][]s57.LonLat) ?s57.LonLat {
-    var total: usize = 0;
-    for (geo_parts) |p| total += p.len;
-    if (total == 0) return null;
-    var mid = total / 2;
+/// The point at half the length of a line, as the rules place the symbols and
+/// the text of a curve (LinePlacement:Relative,0.5). The length is that of the
+/// drawing, in web-mercator. The gap between two parts has no length, so the
+/// point is always on the line. A line with no length gives its first point.
+fn lineMiddle(geo_parts: []const []s57.LonLat) ?s57.LonLat {
+    var total: f64 = 0;
+    var first: ?s57.LonLat = null;
     for (geo_parts) |p| {
-        if (mid < p.len) return p[mid];
-        mid -= p.len;
+        if (first == null and p.len > 0) first = p[0];
+        for (0..p.len -| 1) |i| total += worldLen(p[i], p[i + 1]);
     }
-    return null; // unreachable: mid < total
+    if (!(total > 0)) return first;
+    var left = total / 2;
+    var last = first;
+    for (geo_parts) |p| {
+        for (0..p.len -| 1) |i| {
+            const len = worldLen(p[i], p[i + 1]);
+            if (len <= 0) continue;
+            // At the end of a part, the rounding does not move the point to the next.
+            if (left <= len * (1 + 1e-9)) {
+                const a = tile.lonLatToWorld(p[i].lon(), p[i].lat());
+                const b = tile.lonLatToWorld(p[i + 1].lon(), p[i + 1].lat());
+                const t = @min(left / len, 1);
+                // A straight line in web-mercator, as the tiles draw it.
+                const at = tile.tileToLonLat(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), 0, 0, 0, 1);
+                return s57.LonLat.init(at[0], at[1]);
+            }
+            left -= len;
+            last = p[i + 1];
+        }
+    }
+    return last; // the rounding of the sum left a rest past the last segment
 }
 
-test "lineMidVertex: middle vertex of the concatenated FSPT chain" {
-    const v = struct {
-        fn f(i: i32) s57.LonLat {
-            return .{ .lon_e7 = i, .lat_e7 = i };
+fn worldLen(a: s57.LonLat, b: s57.LonLat) f64 {
+    const wa = tile.lonLatToWorld(a.lon(), a.lat());
+    const wb = tile.lonLatToWorld(b.lon(), b.lat());
+    return std.math.hypot(wb[0] - wa[0], wb[1] - wa[1]);
+}
+
+test "lineMiddle: half the length of the line, not its middle vertex" {
+    const pt = s57.LonLat.init;
+    const near = struct {
+        fn f(want: s57.LonLat, parts: []const []s57.LonLat) !void {
+            const got = lineMiddle(parts).?;
+            try std.testing.expect(@abs(got.lon_e7 - want.lon_e7) <= 1);
+            try std.testing.expect(@abs(got.lat_e7 - want.lat_e7) <= 1);
         }
     }.f;
-    {
-        var empty: [0][]s57.LonLat = .{};
-        try std.testing.expect(lineMidVertex(&empty) == null);
-        var ep: [0]s57.LonLat = .{};
-        var one_empty = [_][]s57.LonLat{&ep};
-        try std.testing.expect(lineMidVertex(&one_empty) == null);
-    }
-    // Single part, 5 vertices -> index 2.
-    {
-        var p0 = [_]s57.LonLat{ v(0), v(1), v(2), v(3), v(4) };
-        var parts = [_][]s57.LonLat{&p0};
-        try std.testing.expectEqual(@as(i32, 2), lineMidVertex(&parts).?.lon_e7);
-    }
-    // Two parts (3 + 2 = 5) -> global index 2 is the last vertex of part 0.
-    {
-        var p0 = [_]s57.LonLat{ v(0), v(1), v(2) };
-        var p1 = [_]s57.LonLat{ v(3), v(4) };
-        var parts = [_][]s57.LonLat{ &p0, &p1 };
-        try std.testing.expectEqual(@as(i32, 2), lineMidVertex(&parts).?.lon_e7);
-    }
-    // Two parts (2 + 3 = 5) -> global index 2 is the first vertex of part 1.
-    {
-        var p0 = [_]s57.LonLat{ v(0), v(1) };
-        var p1 = [_]s57.LonLat{ v(2), v(3), v(4) };
-        var parts = [_][]s57.LonLat{ &p0, &p1 };
-        try std.testing.expectEqual(@as(i32, 2), lineMidVertex(&parts).?.lon_e7);
-    }
+    try std.testing.expect(lineMiddle(&.{}) == null);
+    var none: [0]s57.LonLat = .{};
+    try std.testing.expect(lineMiddle(&.{&none}) == null);
+    // Two points: the middle vertex is the end of the line.
+    var two = [_]s57.LonLat{ pt(10, 0), pt(20, 0) };
+    try near(pt(15, 0), &.{&two});
+    // The vertices are close together at one end.
+    var dense = [_]s57.LonLat{ pt(0, 0), pt(0.1, 0), pt(0.2, 0), pt(0.3, 0), pt(10, 0) };
+    try near(pt(5, 0), &.{&dense});
+    // The gap between two parts has no length: 4 + 4 degrees of line.
+    var west = [_]s57.LonLat{ pt(0, 0), pt(4, 0) };
+    var east = [_]s57.LonLat{ pt(50, 0), pt(54, 0) };
+    try near(pt(4, 0), &.{ &west, &east });
+    var east6 = [_]s57.LonLat{ pt(50, 0), pt(56, 0) };
+    try near(pt(51, 0), &.{ &west, &east6 });
+    // A north-south line: the middle of the drawing is north of the mean
+    // latitude, because web-mercator stretches toward the pole.
+    var north = [_]s57.LonLat{ pt(0, 0), pt(0, 60) };
+    try std.testing.expectApproxEqAbs(@as(f64, 35.264), lineMiddle(&.{&north}).?.lat(), 0.001);
+    // No length: the first point.
+    var dot = [_]s57.LonLat{ pt(7, 7), pt(7, 7) };
+    try near(pt(7, 7), &.{&dot});
+}
+
+test "the dashes of a complex line style have the pen of the style" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const info = linestyle.Info{ .period_px = 40, .on_runs = &.{.{ 0, 20 }}, .symbols = &.{}, .color_token = "CHMGD", .width_px = 1.2 };
+    var line = [_]s57.LonLat{ s57.LonLat.init(-90, 0), s57.LonLat.init(90, 0) };
+    const parts = [_][]s57.LonLat{&line};
+    const box = tile.Box.default(tile.EXTENT, tile.BUFFER);
+    const meta = rs.FeatureMeta{};
+    // The running pen of the instructions is black (instructions.parse).
+    var drawn = @import("render").inspect.InspectSurface.init(a);
+    try linestyle.drawComplexLine(a, &parts, info, "CTYARE51", "CHBLK", true, 0, 0, 0, box, &meta, drawn.asSurface());
+    const calls = drawn.features.items[0].calls.items;
+    try std.testing.expect(calls.len > 1);
+    for (calls) |c| try std.testing.expectEqualStrings("CHMGD", c.stroke_line.token);
+    var baked = TileSurface.init(a, .mvt);
+    try linestyle.drawComplexLine(a, &parts, info, "CTYARE51", "CHBLK", true, 0, 0, 0, box, &meta, baked.asSurface());
+    try std.testing.expectEqualStrings("CHMGD", findProp(baked.lines.items[0].properties, "color_token").?.string);
+    // A style with no pen keeps the color of the instruction.
+    var bare = info;
+    bare.color_token = "";
+    try std.testing.expectEqualStrings("CHGRD", bare.pen("CHGRD"));
 }
 
 /// True when `variant` is a usable display-variant stream that genuinely differs
@@ -1736,6 +1918,63 @@ fn variantDiffers(base: []const u8, variant: ?[]const u8) bool {
     if (std.mem.startsWith(u8, v, "ERROR:")) return false;
     return !std.mem.eql(u8, base, v);
 }
+
+/// The entry of a danger in CellOpts.dangers. Null for an object of another
+/// class, and for a portrayal that ran with the settings of the mariner.
+fn dangerEntry(f: s57.Feature, fi: usize, opts: CellOpts) ?s57.danger.Entry {
+    if (f.objl != 86 and f.objl != 153 and f.objl != 159) return null; // OBSTRN, UWTROC, WRECKS
+    const list = opts.dangers orelse return null;
+    return if (fi < list.len) list[fi] else .unknown;
+}
+
+/// The FeatureMeta.danger of the marks of `f` that are the same for each setting.
+fn dangerMeta(f: s57.Feature, fi: usize, opts: CellOpts) ?rs.Danger {
+    return switch (dangerEntry(f, fi, opts) orelse return null) {
+        .unknown => .{ .kind = .unknown },
+        .fixed, .choice => .{ .kind = .fixed },
+    };
+}
+
+/// Walks the results of the danger rules for one feature: each stream with the
+/// settings that it is for. No two of them show for the same settings. The two
+/// sides of the safety depth are one item when they differ only in the glyphs
+/// that the surfaces select again: the digits of the depth, and DANGER01 or
+/// DANGER02.
+const DangerMarks = struct {
+    choice: s57.danger.Choice,
+    at: usize = 0,
+
+    const Item = struct { stream: []const u8, danger: rs.Danger };
+
+    fn next(self: *DangerMarks, a: Allocator) !?Item {
+        while (self.at < 2 * s57.danger.Outcome.count) {
+            const o = self.at / 2;
+            const below = self.at % 2 == 1;
+            self.at += 1;
+            const shoal = self.choice.shoal[o] orelse continue;
+            const both = if (self.choice.deep[o]) |deep| try sameMarks(a, shoal, deep) else true;
+            if (both and below) continue;
+            return .{ .stream = if (below) self.choice.deep[o].? else shoal, .danger = .{
+                .kind = switch (std.enums.values(s57.danger.Outcome)[o]) {
+                    .normal => .normal,
+                    .isolated => .isolated,
+                    .shallow => .shallow,
+                },
+                .depth = self.choice.depth,
+                .water = self.choice.water orelse std.math.inf(f64),
+                .deep = if (both) null else below,
+            } };
+        }
+        return null;
+    }
+
+    fn sameMarks(a: Allocator, shoal: []const u8, deep: []const u8) !bool {
+        if (std.mem.eql(u8, shoal, deep)) return true;
+        const ring = try std.mem.replaceOwned(u8, a, deep, "SOUNDGC2", "SOUNDSC3");
+        const digits = try std.mem.replaceOwned(u8, a, ring, "PointInstruction:SOUNDG", "PointInstruction:SOUNDS");
+        return std.mem.eql(u8, shoal, try std.mem.replaceOwned(u8, a, digits, "PointInstruction:DANGER02", "PointInstruction:DANGER01"));
+    }
+};
 
 /// Drive one feature's S-101 instruction stream (plus its optional plain/simplified
 /// display variants) through the Surface: parse each pass and hand it to
@@ -1751,6 +1990,15 @@ fn processFeatureInstr(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, 
         try nat_list.append(a, .{ .lang = p.lang, .texts = (try instructions.parse(a, p.stream.?)).texts });
     }
     const nat_texts: []const ParsedLang = nat_list.items;
+    if (dangerEntry(f, fi, opts)) |e| if (e == .choice) {
+        var it = DangerMarks{ .choice = e.choice };
+        while (try it.next(a)) |m| {
+            var mopts = opts;
+            mopts.danger = m.danger;
+            try processFeatureParsed(a, cell, f, fi, geo, geo_world, try instructions.parse(a, m.stream), nat_texts, 2, 2, 2, z, x, y, tb, box, mopts, surf);
+        }
+        return;
+    };
     if (f.prim == 1) {
         // The sector-leg axis first: only LightSectored features carry a
         // lights variant, and none of those carries a simplified one, so the
@@ -1858,7 +2106,7 @@ fn emitAugFigures(a: Allocator, figs: []const instructions.AugFigure, anchor: s5
         for (sub) |run| if (run.len >= 2) try kept.append(a, run);
         if (kept.items.len == 0) continue;
 
-        var fig_meta = fmeta;
+        var fig_meta = painted(fmeta, fig.paint);
         fig_meta.vg = if (fig.vg != 0) fig.vg else fmeta.vg; // sector arcs filter on their own VG
         try surf.beginFeature(&fig_meta);
         try surf.strokeLine(fig.color, fig.width_mm * pxmm, if (fig.dashed) .dashed else .solid, kept.items, null);
@@ -1866,16 +2114,32 @@ fn emitAugFigures(a: Allocator, figs: []const instructions.AugFigure, anchor: s5
     }
 }
 
+/// What depthVals adds to DRVAL1 for an area with no DRVAL2, in metres.
+const NO_DRVAL2_STEP = 0.01;
+/// The DRVAL1 of depthVals for an area with no DRVAL1, in metres.
+const NO_DRVAL1 = -1;
+
 /// DEPARE (42) / DRGARE (46) depth-area DRVAL1/DRVAL2 (metres), as f32 to match the
-/// Go baker's `depthVals` + `mvt.FloatVal`. DRVAL2 falls back to DRVAL1 when absent;
-/// a non-depth area or a missing DRVAL1 -> null (the props are omitted). The style's
+/// Go baker's `depthVals` + `mvt.FloatVal`. An area with no DRVAL1 gets -1, and an
+/// area with no DRVAL2 gets DRVAL1 + 0.01, as S-52 DEPARE03 gives them: for SEABED01
+/// the water is safe when DRVAL1 is the safety contour or deeper and DRVAL2 is
+/// deeper than it, and the S-101 rule skips the second test for an area with
+/// no maximum. A dredged area has no DRVAL2. An area with no DRVAL1 is shallow
+/// water for each contour, with the shallow pattern.
+/// A non-depth area -> null (the props are omitted), and a DEPARE with no depth
+/// at all too: the rules do not run SEABED01 on it, and it keeps the color of
+/// an area with no survey. The style's
 /// `areasFillColor` keys on `drval1` to run SEABED01 shading (incl. the DEPDW/white
 /// deep-water shade) + the safety-contour line + shallow pattern LIVE against the
 /// mariner's contours, so depth areas must carry their range.
 fn depthVals(f: s57.Feature) ?[2]f32 {
     if (f.objl != 42 and f.objl != 46) return null;
-    const d1 = f.attrFloat(s57.ATTR_DRVAL1) orelse return null;
-    const d2 = f.attrFloat(s57.ATTR_DRVAL2) orelse d1;
+    const max = f.attrFloat(s57.ATTR_DRVAL2);
+    const d1 = f.attrFloat(s57.ATTR_DRVAL1) orelse blk: {
+        if (f.objl == 42 and max == null) return null;
+        break :blk NO_DRVAL1;
+    };
+    const d2 = max orelse d1 + NO_DRVAL2_STEP;
     return .{ @floatCast(d1), @floatCast(d2) };
 }
 
@@ -1905,18 +2169,84 @@ fn pickJson(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, pick: bool)
     return encodeS57Attrs(a, f) catch "";
 }
 
+// The feature's LNAM for the tile properties (GDAL's form), when the bake
+// asks for the feature links. "" = omitted.
+fn lnamProp(a: Allocator, f: s57.Feature, on: bool) []const u8 {
+    if (!on or f.foid == 0) return "";
+    return a.dupe(u8, &s57.lnamHex(f.foid)) catch "";
+}
+
+// The LNAMs that the feature's FFPT pointers name, comma-joined in record
+// order (a tile property holds no list). "" = no link, or links off.
+fn lnamRefsProp(a: Allocator, f: s57.Feature, on: bool) []const u8 {
+    if (!on or f.frefs.len == 0) return "";
+    const out = a.alloc(u8, f.frefs.len * 17 - 1) catch return "";
+    for (f.frefs, 0..) |r, i| {
+        @memcpy(out[i * 17 ..][0..16], &s57.lnamHex(r.lnam));
+        if (i + 1 < f.frefs.len) out[i * 17 + 16] = ',';
+    }
+    return out;
+}
+
+/// The metadata of one symbol of a feature: that of the feature, and the group
+/// of the symbol that the feature does not have. The rules give a symbol at most
+/// one such group.
+fn symbolMeta(base: rs.FeatureMeta, sym: instructions.Point) rs.FeatureMeta {
+    var meta = base;
+    for (sym.groups) |g| if (g != base.vg) {
+        meta.vg2 = g;
+    };
+    return meta;
+}
+
+/// The depth range of a data-quality zone (M_QUAL), or null for each other
+/// feature and for a zone with no range.
+fn zoneRange(class: []const u8, f: s57.Feature) ?rs.ZoneRange {
+    if (!style.mariner.isDataQuality(class)) return null;
+    const lo = f.attrFloat(s57.ATTR_DRVAL1);
+    const hi = f.attrFloat(s57.ATTR_DRVAL2);
+    if (lo == null and hi == null) return null;
+    return .{ .lo = lo orelse -std.math.inf(f64), .hi = hi orelse std.math.inf(f64) };
+}
+
+/// `m` with the drawing priority, the display plane, the viewing group, and the
+/// display category of one instruction.
+fn painted(m: rs.FeatureMeta, paint: ?instructions.Paint) rs.FeatureMeta {
+    var out = m;
+    if (paint) |p| {
+        out.display_priority = p.priority;
+        out.display_plane = p.plane;
+        if (p.vg != 0) out.vg = p.vg;
+        if (p.cat) |c| out.display_category = c;
+    }
+    return out;
+}
+
+/// The paint of the digits of a sounding.
+fn soundingPaint(p: instructions.Portrayal) ?instructions.Paint {
+    for (p.points) |sym| if (isSoundingName(sym.symbol)) return sym.paint;
+    return null;
+}
+
 fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, geo: ?GeoParts, geo_world: ?GeoWorld, p: instructions.Portrayal, nat_texts: []const ParsedLang, bnd: i64, pts: i64, sect: i64, z: u8, x: u32, y: u32, tb: [4]f64, box: tile.Box, opts: CellOpts, surf: rs.Surface) !void {
-    const scamin = effScamin(f, opts);
+    const danger = opts.danger orelse dangerMeta(f, fi, opts);
+    const unknown = if (danger) |d| d.kind == .unknown else false;
+    const scamin = if (p.no_scale_minimum or unknown) null else effScamin(f, opts);
+    if (opts.no_scamin_only and scamin != null) return;
     const cell_name = if (opts.pick_attrs) cell.name else "";
     const fmeta = rs.FeatureMeta{
         .display_priority = p.display_priority,
         .display_plane = p.plane,
         .display_category = p.cat,
         .vg = p.vg,
+        .zone = zoneRange(pickClass(cell, f, fi), f),
         .scamin = scamin,
         .oscl = opts.oscl,
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = cell_name,
         .band = opts.band,
         .date_start = p.date_start,
@@ -1924,6 +2254,7 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
         .bnd = bnd,
         .pts = pts,
         .sect = sect,
+        .danger = danger,
     };
 
     // ── Point features ──────────────────────────────────────────────────────────
@@ -1952,8 +2283,8 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                 }
                 if (has and std.math.isFinite(valsou)) {
                     const q = soundingQualityFlags(f);
-                    try surf.beginFeature(&fmeta);
-                    try surf.drawSounding(valsou, q.swept, q.low_acc, pt);
+                    try surf.beginFeature(&painted(fmeta, soundingPaint(p)));
+                    try surf.drawSounding(valsou, q.swept, q.low_acc or hasAccuracyRing(p.points), pt);
                     try surf.endFeature();
                     routed_sounding = true;
                 }
@@ -1963,15 +2294,17 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                 const is_d12 = std.mem.eql(u8, sym.symbol, "DANGER01") or std.mem.eql(u8, sym.symbol, "DANGER02");
                 const danger_class = f.objl == 86 or f.objl == 153 or f.objl == 159;
                 const danger_depth: ?f64 = if (is_d12 and danger_class) f.attrFloat(s57.ATTR_VALSOU) else null;
-                try surf.beginFeature(&fmeta);
+                const meta = symbolMeta(painted(fmeta, sym.paint), sym);
+                try surf.beginFeature(&meta);
                 try surf.drawSymbol(sym.symbol, pt, sym.rotation, SYMBOL_SCALE, sym.rot_north, .point, danger_depth);
                 try surf.endFeature();
             }
             for (p.texts, 0..) |t, ti| {
                 var ts = textStyleFor(t, f, fmeta);
-                const label = try expandSeabedText(a, fmeta.class, stripNameTag(t.text));
+                const label = try labelText(a, fmeta.class, t.text);
+                ts.official = officialText(label, t.text);
                 ts.national = try nationalTexts(a, fmeta.class, nat_texts, ti, t.text);
-                try surf.beginFeature(&fmeta);
+                try surf.beginFeature(&painted(fmeta, t.paint));
                 try surf.drawText(label, &ts, pt);
                 try surf.endFeature();
             }
@@ -2016,16 +2349,19 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
         const arings = if (opts.cover_clip) |cc| subtractCoverage(a, rings.items, cc) else rings.items;
         if (arings.len > 0) {
             const rparts = try mvt.orientAreaRings(a, arings);
+            // A tile that is inside a hole has rings, and no area. A line of the
+            // feature can still be in it.
+            const has_area = rparts.len > 0;
             const dv = depthVals(f);
             const dr: ?rs.DepthRange = if (dv) |d| .{ .d1 = d[0], .d2 = d[1] } else null;
-            const fillmeta = fmeta;
-            if (!opts.suppress_fills) if (p.fill_token) |token| {
-                try surf.beginFeature(&fillmeta);
+            if (has_area and !opts.suppress_fills) if (p.fill_token) |token| {
+                try surf.beginFeature(&painted(fmeta, p.fill_paint));
                 try surf.fillArea(token, rparts, dr);
                 try surf.endFeature();
             };
-            if (!opts.suppress_patterns) for (p.patterns) |pat| {
-                try surf.beginFeature(&fillmeta);
+            if (has_area and !opts.suppress_patterns) try surf.shallowPattern(&fmeta, dr, rparts);
+            if (has_area and !opts.suppress_patterns) for (p.patterns, 0..) |pat, i| {
+                try surf.beginFeature(&painted(fmeta, if (i < p.pattern_paints.len) p.pattern_paints[i] else null));
                 try surf.fillPattern(pat, rparts);
                 try surf.endFeature();
             };
@@ -2071,6 +2407,7 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
         var want_geo = false;
         var want_proj = false;
         if (!opts.suppress_lines) for (p.lines) |ln| {
+            if (ln.edges.len > 0) continue; // clipped with its own edges below
             if (!std.mem.eql(u8, ln.style, "solid") and linestyle.lookup(ln.style) != null) want_geo = true else want_proj = true;
         };
         if (want_geo) stroke_geo = clipGeoPartsOutsideCover(a, stroke_geo, cc, z, x, y);
@@ -2080,20 +2417,24 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
     const force_dash = !quaposSolidClass(f.objl) and s57.isLowAccuracyQuapos(cell.featureQuapos(f));
 
     if (!opts.suppress_lines) for (p.lines) |ln| {
+        const lmeta = painted(fmeta, ln.paint);
+        if (ln.edges.len > 0) {
+            try emitEdgeLine(a, cell, f, ln, lmeta, valdco, z, x, y, tb, box, opts, surf);
+            continue;
+        }
         if (!std.mem.eql(u8, ln.style, "solid")) {
             if (linestyle.lookup(ln.style)) |info| {
                 // Complex linestyle: tessellated dash runs + tangent-rotated symbols.
-                try linestyle.drawComplexLine(a, stroke_geo, info, ln.style, ln.color, !opts.suppress_points, z, x, y, box, &fmeta, surf);
+                try linestyle.drawComplexLine(a, stroke_geo, info, ln.style, ln.color, !opts.suppress_points, z, x, y, box, &lmeta, surf);
                 continue;
             }
         }
-        const dash_str: []const u8 = if (std.mem.eql(u8, ln.style, "solid"))
-            (if (force_dash) "dashed" else "solid")
-        else
-            "dashed";
-        const dash: rs.Dash = if (std.mem.eql(u8, dash_str, "solid")) .solid else .dashed;
-        try linestyle.drawPlainLine(a, stroke_proj, ln.color, ln.width, dash, box, opts.detail, &fmeta, valdco, surf);
+        var dash = rs.Dash.named(ln.style);
+        if (dash == .solid and force_dash) dash = .dashed;
+        try linestyle.drawPlainLine(a, stroke_proj, ln.color, ln.width, dash, box, opts.detail, &lmeta, valdco, surf);
     };
+    // Once for the feature: the edges are the same in the two boundary passes.
+    if (!opts.suppress_lines and bnd != 0) try emitSafetyEdges(a, cell, fi, fmeta, z, x, y, tb, box, opts, surf);
 
     if (!opts.suppress_points and p.texts.len > 0) {
         if (featureAnchor(a, cell, f, fi, geo_parts)) |rp| {
@@ -2101,9 +2442,10 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                 const cpt = tile.project(rp.lon(), rp.lat(), z, x, y, tile.EXTENT);
                 for (p.texts, 0..) |t, ti| {
                     var ts = textStyleFor(t, f, fmeta);
-                    const body = try expandSeabedText(a, fmeta.class, stripNameTag(t.text));
+                    const body = try labelText(a, fmeta.class, t.text);
+                    ts.official = officialText(body, t.text);
                     ts.national = try nationalTexts(a, fmeta.class, nat_texts, ti, t.text);
-                    try surf.beginFeature(&fmeta);
+                    try surf.beginFeature(&painted(fmeta, t.paint));
                     if (dredgedDepth(f, surf, body)) |d| {
                         try surf.drawDepthText(d.value, d.trailer, &ts, cpt);
                     } else {
@@ -2130,8 +2472,8 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                     }
                     if (has and std.math.isFinite(valsou)) {
                         const q = soundingQualityFlags(f);
-                        try surf.beginFeature(&fmeta);
-                        try surf.drawSounding(valsou, q.swept, q.low_acc, cpt);
+                        try surf.beginFeature(&painted(fmeta, soundingPaint(p)));
+                        try surf.drawSounding(valsou, q.swept, q.low_acc or hasAccuracyRing(p.points), cpt);
                         try surf.endFeature();
                         routed_sounding = true;
                     }
@@ -2141,16 +2483,18 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                 // so a chart shown in feet reads in feet; its SAFCON glyphs are
                 // then dropped below. Surfaces without a unit keep them.
                 var routed_contour = false;
+                var contour_meta = fmeta;
                 if (valdco) |v| {
                     if (surf.wantsContourLabel()) {
                         for (p.points) |sym| {
                             if (isSafconName(sym.symbol)) {
                                 routed_contour = true;
+                                contour_meta = symbolMeta(painted(fmeta, sym.paint), sym);
                                 break;
                             }
                         }
                         if (routed_contour) {
-                            try surf.beginFeature(&fmeta);
+                            try surf.beginFeature(&contour_meta);
                             try surf.drawContourLabel(v, cpt);
                             try surf.endFeature();
                         }
@@ -2162,13 +2506,79 @@ fn processFeatureParsed(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize,
                     const is_d12 = std.mem.eql(u8, sym.symbol, "DANGER01") or std.mem.eql(u8, sym.symbol, "DANGER02");
                     const danger_class = f.objl == 86 or f.objl == 153 or f.objl == 159;
                     const danger_depth: ?f64 = if (is_d12 and danger_class) f.attrFloat(s57.ATTR_VALSOU) else null;
-                    try surf.beginFeature(&fmeta);
+                    const meta = symbolMeta(painted(fmeta, sym.paint), sym);
+                    try surf.beginFeature(&meta);
                     try surf.drawSymbol(sym.symbol, cpt, sym.rotation, SYMBOL_SCALE, sym.rot_north, .point, danger_depth);
                     try surf.endFeature();
                 }
             }
         }
     }
+}
+
+/// A line on some of the edges of a feature (instructions.Line.edges): the rule
+/// gave the look of these edges from their own position quality, so the dashes
+/// for a low accuracy do not apply here. The edges that the feature does not
+/// draw stay out, as for a line on the whole geometry.
+fn emitEdgeLine(a: Allocator, cell: s57.Cell, f: s57.Feature, ln: instructions.Line, fmeta: rs.FeatureMeta, valdco: ?f64, z: u8, x: u32, y: u32, tb: [4]f64, box: tile.Box, opts: CellOpts, surf: rs.Surface) !void {
+    var on: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (ln.edges) |rcid| try on.put(a, rcid, {});
+    var refs = std.ArrayList(s57.SpatialRef).empty;
+    for (f.refs) |ref| if (ref.name.rcnm == s57.RCNM_VE and on.contains(ref.name.rcid)) try refs.append(a, ref);
+    var part_of = f;
+    part_of.refs = refs.items;
+    var geo = std.ArrayList([]s57.LonLat).empty;
+    for (try cell.drawableLineParts(a, part_of)) |part| {
+        if (part.len >= 2 and overlaps(geomBounds(part), tb)) try geo.append(a, part);
+    }
+    if (linestyle.lookup(ln.style)) |info| {
+        const parts = if (opts.cover_clip) |cc| clipGeoPartsOutsideCover(a, geo.items, cc, z, x, y) else geo.items;
+        return linestyle.drawComplexLine(a, parts, info, ln.style, ln.color, !opts.suppress_points, z, x, y, box, &fmeta, surf);
+    }
+    var proj = std.ArrayList([]const mvt.Point).empty;
+    for (geo.items) |part| {
+        const pts = try a.alloc(mvt.Point, part.len);
+        for (part, pts) |p, *q| q.* = tile.project(p.lon(), p.lat(), z, x, y, tile.EXTENT);
+        try proj.append(a, pts);
+    }
+    const parts = if (opts.cover_clip) |cc| clipRunsOutsideCover(a, proj.items, cc) else proj.items;
+    const dash: rs.Dash = if (std.mem.eql(u8, ln.style, "solid")) .solid else .dashed;
+    try linestyle.drawPlainLine(a, parts, ln.color, ln.width, dash, box, opts.detail, &fmeta, valdco, surf);
+}
+
+/// The safety contour on the edges that depth area `fi` draws: a DEPSC line of
+/// 0.64 mm in viewing group 13010 at priority 24 (S-101 DEPARE03). Each line has
+/// its range, so a surface shows only those of the mariner's safety contour.
+/// The depth contour on the edge has its own label, so the line has none.
+fn emitSafetyEdges(a: Allocator, cell: s57.Cell, fi: usize, base: rs.FeatureMeta, z: u8, x: u32, y: u32, tb: [4]f64, box: tile.Box, opts: CellOpts, surf: rs.Surface) !void {
+    if (cell.safety_edges.size == 0 or cell.features[fi].prim != 3) return;
+    const cached: ?[]const []const s57.safety.Run = cell.safety_runs;
+    for (if (cached) |c| c[fi] else try s57.safety.runs(a, cell, fi)) |run| {
+        if (!overlaps(geomBounds(run.points), tb)) continue;
+        const proj = try a.alloc(mvt.Point, run.points.len);
+        for (run.points, proj) |p, *q| q.* = tile.project(p.lon(), p.lat(), z, x, y, tile.EXTENT);
+        var parts: []const []const mvt.Point = &.{proj};
+        if (opts.cover_clip) |cc| parts = clipRunsOutsideCover(a, parts, cc);
+        var meta = base;
+        meta.display_priority = 24;
+        meta.display_plane = 0;
+        meta.display_category = 0;
+        meta.vg = 13010;
+        meta.bnd = 2;
+        meta.s57_json = ""; // the depth area answers the pick
+        meta.lnam = "";
+        meta.lnam_refs = "";
+        meta.safety = .{ .lo = run.lo, .hi = run.hi, .valdco = run.valdco };
+        try linestyle.drawPlainLine(a, parts, "DEPSC", 0.64 * instructions.PX_PER_MM, if (run.low_accuracy) .dashed else .solid, box, opts.detail, &meta, null, surf);
+    }
+}
+
+/// The runs of each feature (Cell.safety_runs), assembled once for all tiles
+/// of a bake.
+pub fn buildSafetyRuns(a: Allocator, cell: *const s57.Cell) ![]const []const s57.safety.Run {
+    const out = try a.alloc([]const s57.safety.Run, cell.features.len);
+    for (out, 0..) |*o, fi| o.* = if (cell.features[fi].prim == 3) try s57.safety.runs(a, cell.*, fi) else &.{};
+    return out;
 }
 
 /// Native S-52 fallback for SweptArea (SWPARE, objl 134). The S-101 Portrayal
@@ -2184,7 +2594,10 @@ fn emitSweptAreaFallback(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize
         .display_priority = 6,
         .scamin = effScamin(f, opts),
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = if (opts.pick_attrs) cell.name else "",
         .band = opts.band,
     };
@@ -2222,15 +2635,14 @@ fn emitSweptAreaFallback(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize
     try surf.endFeature();
 }
 
-/// Native S-52 fallback for M_NSYS (objl 306) — the Go reference's navSystemBuild.
+/// Native S-52 fallback for an M_NSYS (objl 306) with no portrayal, for the
+/// meta-bounds view. The S-101 rule draws an area with ORIENT.
 /// A marine navigation-system meta-area whose boundary is the IALA-A / IALA-B system
 /// limit: stroke each ring with the MARSYS51 complex linestyle — the dashed "—A——B—"
 /// pattern carrying the EMMARS01 (IALA-A) and EMMARS02 (IALA-B) letter symbols — or
 /// NAVARE51 when ORIENT marks a direction of buoyage. The S-101 catalogue routes
 /// M_NSYS to nothing (the S-101 adapter excludes it so this rule owns it), so without this
-/// the boundary draws nothing. DrawingPriority 12. NOTE: the ORIENT-only DIRBOY
-/// direction-of-buoyage arrow (DIRBOY01/A1/B1, CentreOnArea) is not yet ported —
-/// absent on the reference data; the A/B boundary line is the visible feature.
+/// the boundary draws nothing. DrawingPriority 12.
 fn emitNavSystemFallback(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, geo: ?GeoParts, z: u8, x: u32, y: u32, tb: [4]f64, box: tile.Box, opts: CellOpts, surf: rs.Surface) !void {
     if (opts.suppress_lines) return;
     // S-52 §8.6.2 boundary masking, mirrored from the portrayal stroke path: the
@@ -2247,7 +2659,10 @@ fn emitNavSystemFallback(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize
         .display_priority = 12,
         .scamin = effScamin(f, opts),
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = if (opts.pick_attrs) cell.name else "",
         .band = opts.band,
     };
@@ -2340,7 +2755,10 @@ fn emitDashedBoundary(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, g
         .display_priority = 6,
         .scamin = effScamin(f, opts),
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = if (opts.pick_attrs) cell.name else "",
         .band = opts.band,
     };
@@ -2391,6 +2809,7 @@ fn emitOverscaleHatch(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, g
     }
     if (rings.items.len == 0) return;
     const parts = try mvt.orientAreaRings(a, rings.items);
+    if (parts.len == 0) return; // the tile is inside a hole
     const fmeta = rs.FeatureMeta{
         // S-52 §10.1.10.2: the overscale pattern draws at display priority 3 in
         // DISPLAY BASE (the indication is never optional content). No class/pick
@@ -2424,6 +2843,9 @@ pub const LangStreams = struct {
 
 pub const CellRef = struct {
     cell: *s57.Cell,
+    /// Write the S-57 feature-to-feature links (LNAM, LNAM_REFS) into the
+    /// feature properties. Off by default: the default tiles do not change.
+    feature_links: bool = false,
     portrayal: ?[]const ?[]const u8 = null,
     portrayal_plain: ?[]const ?[]const u8 = null,
     portrayal_simplified: ?[]const ?[]const u8 = null,
@@ -2469,6 +2891,9 @@ pub const CellRef = struct {
     /// Max ground-distance sector-leg length (metres) among the cell's lights
     /// (see CellOpts.light_range_m) — the honest LIGHTS cull margin.
     light_range_m: f64 = 0,
+    /// The results of the danger rules by feature index (s57.danger). Null when
+    /// `portrayal` is for the settings of the mariner.
+    dangers: ?[]const s57.danger.Entry = null,
     /// Isolated single-feature render (see CellOpts.only_fi): portray ONLY the
     /// feature at this index. null = the normal whole-cell pass.
     only_fi: ?usize = null,
@@ -2509,7 +2934,9 @@ pub fn encodeTile(scratch: Allocator, out: Allocator, cells: []const CellRef, z:
             .eff_scamin_floor = cr.eff_scamin_floor,
             .sounding_scamin = if (cr.sounding_scamin != 0) cr.sounding_scamin else soundingScamin(cr.cell.params.cscl),
             .pick_attrs = pick_attrs,
+            .feature_links = cr.feature_links,
             .light_range_m = cr.light_range_m,
+            .dangers = cr.dangers,
             .only_fi = cr.only_fi,
         };
         try appendCellFeatures(a, surf, &mvt_surf, opts, cr.cell, cr.portrayal, cr.portrayal_plain, cr.portrayal_simplified, cr.portrayal_lights, cr.portrayal_national, cr.geo, cr.geo_world, cr.feat_bbox, z, x, y, tb, box);
@@ -2570,7 +2997,9 @@ pub fn appendTile(surf: rs.Surface, scratch: Allocator, cells: []const CellRef, 
             .eff_scamin_floor = cr.eff_scamin_floor,
             .sounding_scamin = if (cr.sounding_scamin != 0) cr.sounding_scamin else soundingScamin(cr.cell.params.cscl),
             .pick_attrs = pick_attrs,
+            .feature_links = cr.feature_links,
             .light_range_m = cr.light_range_m,
+            .dangers = cr.dangers,
             .only_fi = cr.only_fi,
         };
         try appendCellFeatures(scratch, surf, null, opts, cr.cell, cr.portrayal, cr.portrayal_plain, cr.portrayal_simplified, cr.portrayal_lights, cr.portrayal_national, cr.geo, cr.geo_world, cr.feat_bbox, z, x, y, tb, box);
@@ -2627,13 +3056,21 @@ pub const ViewTiles = struct {
     /// value becomes 0 and lon clamps to ±tile.MAX_ABS_LON, so no float to int
     /// conversion sees a value out of range. The entry points reject those
     /// inputs before this.
-    pub fn init(center_lon_in: f64, center_lat_in: f64, zoom_in: f64, w_px_in: u32, h_px_in: u32, px_per_tile: f32) ViewTiles {
+    pub fn init(center_lon: f64, center_lat: f64, zoom_in: f64, w_px: u32, h_px: u32, px_per_tile: f32) ViewTiles {
+        const zoom = if (std.math.isFinite(zoom_in)) zoom_in else 0;
+        const z: u8 = @intFromFloat(std.math.clamp(@round(zoom), 0, 22));
+        return initAt(center_lon, center_lat, z, w_px, h_px, px_per_tile);
+    }
+
+    /// The tiles of level `z` covering a view that draws a tile
+    /// `px_per_tile` px wide. A view past the deepest zoom of an archive uses
+    /// its deepest level with wider tiles.
+    pub fn initAt(center_lon_in: f64, center_lat_in: f64, z: u8, w_px_in: u32, h_px_in: u32, px_per_tile: f32) ViewTiles {
         const center_lon = if (std.math.isFinite(center_lon_in)) std.math.clamp(center_lon_in, -tile.MAX_ABS_LON, tile.MAX_ABS_LON) else 0;
         const center_lat = if (std.math.isFinite(center_lat_in)) center_lat_in else 0;
-        const zoom = if (std.math.isFinite(zoom_in)) zoom_in else 0;
         const w_px = @min(w_px_in, tile.MAX_VIEW_PX);
         const h_px = @min(h_px_in, tile.MAX_VIEW_PX);
-        const zi: u8 = @intFromFloat(std.math.clamp(@round(zoom), 0, 22));
+        const zi: u8 = @min(z, 22);
         const n_tiles: f64 = @floatFromInt(@as(u32, 1) << @intCast(zi));
         const pt_in: f64 = @floatCast(px_per_tile);
         const pt: f64 = if (std.math.isFinite(pt_in) and pt_in >= 1 and pt_in <= 1 << 16) pt_in else 256;
@@ -2684,11 +3121,33 @@ pub const ViewTiles = struct {
     }
 };
 
-/// Emit one centred point symbol at the feature's anchor — its node (point), line
-/// middle vertex, or area representative point (see featureAnchor) — routed to the
+/// The drawing of a new object (NEWOBJ) from its own symbol instruction (SYMINS),
+/// or null when it has none. It takes the place of the S-101 rule. The view and
+/// the question for the display items at a point both ask here, so they agree.
+pub fn newObjectDrawing(a: Allocator, f: s57.Feature) !?instructions.Portrayal {
+    if (f.objl != 163) return null;
+    return symins.buildSyminsPortrayal(a, f);
+}
+
+/// The metadata of a drawing that no rule gives.
+fn fallbackMeta(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, prio: i64, opts: CellOpts) rs.FeatureMeta {
+    return .{
+        .display_priority = prio,
+        .scamin = effScamin(f, opts),
+        .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
+        .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
+        .cell_name = if (opts.pick_attrs) cell.name else "",
+        .band = opts.band,
+    };
+}
+
+/// Emit one centred point symbol at the feature's anchor — its node (point), the
+/// middle of the line, or area representative point (see featureAnchor) — routed to the
 /// scamin bucket and carrying the feature's pick meta (class/cell/s57/scamin/band).
-/// Shared by the §10.6.1.1 INFORM01 "info available" marker and the §10.1.1
-/// QUESMRK1 unknown-object mark, which differ only in symbol/priority/category.
+/// The §10.6.1.1 INFORM01 "info available" marker uses it.
 /// No-op when the anchor doesn't resolve or falls outside the raw tile bounds.
 fn emitCentredSymbol(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, geo: ?GeoParts, symbol: []const u8, prio: i64, cat: i64, z: u8, x: u32, y: u32, tb: [4]f64, opts: CellOpts, surf: rs.Surface) !void {
     const rp: ?s57.LonLat = if (f.prim == 1)
@@ -2703,9 +3162,13 @@ fn emitCentredSymbol(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, ge
     const fmeta = rs.FeatureMeta{
         .display_priority = prio,
         .display_category = cat,
+        .danger = dangerMeta(f, fi, opts),
         .scamin = effScamin(f, opts),
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = if (opts.pick_attrs) cell.name else "",
         .band = opts.band,
     };
@@ -2730,18 +3193,45 @@ fn emitPickArea(a: Allocator, cell: s57.Cell, f: s57.Feature, fi: usize, geo: ?G
         const ring = try clipSimplifyPoly(a, proj, box, opts.detail);
         if (ring.len >= 3) try rings.append(a, ring);
     }
-    if (rings.items.len == 0) return;
+    const oriented = try mvt.orientAreaRings(a, rings.items);
+    if (oriented.len == 0) return; // no ring in the tile, or the tile is inside a hole
     const fmeta = rs.FeatureMeta{
         .display_priority = 8,
         .display_category = 2,
+        .danger = dangerMeta(f, fi, opts),
         .scamin = effScamin(f, opts),
         .class = pickClass(cell, f, fi),
+        .feature = @intCast(fi),
         .s57_json = pickJson(a, cell, f, fi, opts.pick_attrs),
+        .lnam = lnamProp(a, f, opts.feature_links),
+        .lnam_refs = lnamRefsProp(a, f, opts.feature_links),
         .cell_name = if (opts.pick_attrs) cell.name else "",
         .band = opts.band,
     };
     try surf.beginFeature(&fmeta);
-    try surf.pickArea(try mvt.orientAreaRings(a, rings.items));
+    try surf.pickArea(oriented);
+    try surf.endFeature();
+}
+
+/// The stripes over a chart that its producer withdrew: diagonal lines over the whole
+/// tile, 6 in each width of a tile, so that they meet in the next tile. They are
+/// under the point symbols and the text, and above the areas and most lines.
+fn emitCancelledStripes(a: Allocator, surf: rs.Surface) !void {
+    const per_tile = 6;
+    const extent: i32 = tile.EXTENT;
+    const lines = try a.alloc([]const mvt.Point, 2 * per_tile - 1);
+    for (lines, 1..) |*line, i| {
+        // The line x + y = c, from the lower left to the upper right.
+        const c: i32 = @divTrunc(@as(i32, @intCast(i)) * extent, per_tile);
+        const pts = try a.alloc(mvt.Point, 2);
+        const lo = @max(0, c - extent);
+        const hi = @min(extent, c);
+        pts[0] = .{ .x = lo, .y = c - lo };
+        pts[1] = .{ .x = hi, .y = c - hi };
+        line.* = pts;
+    }
+    try surf.beginFeature(&.{ .display_priority = 17, .display_category = 0, .cancelled = true });
+    try surf.strokeLine("CHMGD", 2, .solid, lines, null);
     try surf.endFeature();
 }
 
@@ -2799,13 +3289,25 @@ fn appendCellFeatures(
         const k = @import("style").scaminGateK(max_abs_lat);
         break :blk k / @as(f64, @floatFromInt(@as(u64, 1) << @intCast(z))) / 2.0;
     } else 0;
+    if (cell.cancelled and opts.only_fi == null) try emitCancelledStripes(a, surf);
     for (cell.features, 0..) |f, fi| {
         // Isolated single-feature render (explore --kitty thumbnail): draw only
         // the requested feature, skip the rest of the cell.
         if (opts.only_fi) |only| if (fi != only) continue;
+        var no_scamin_only = false;
         if (subband_min_denom > 0) {
+            // A danger in safe water has no SCAMIN (S-52 PresLib 13.2.19).
+            const always = if (dangerEntry(f, fi, opts)) |e|
+                e != .fixed
+            else if (portrayal) |pp|
+                fi < pp.len and pp[fi] != null and instructions.noScaleMinimum(pp[fi].?)
+            else
+                false;
             if (effScamin(f, opts)) |sc| {
-                if (@as(f64, @floatFromInt(sc)) < subband_min_denom) continue;
+                if (@as(f64, @floatFromInt(sc)) < subband_min_denom) {
+                    if (!always) continue;
+                    no_scamin_only = true;
+                }
             } else if (f.objl == 75) {
                 // LIGHTS is the one class whose SCAMIN-less features do NOT ride
                 // sub-band: producers leave SCAMIN off most fine-band lights (cell
@@ -2830,6 +3332,7 @@ fn appendCellFeatures(
         };
         var fopts = opts;
         fopts.detail = detail;
+        fopts.no_scamin_only = no_scamin_only;
         // Coverage-clipped best-available composite (point half): where a finer
         // cell's M_COVR contains this feature's position, drop its symbols/text.
         // A POINT tests its own node geometry — exact, and independent of the
@@ -2878,8 +3381,14 @@ fn appendCellFeatures(
             const smeta = rs.FeatureMeta{
                 .display_priority = 18,
                 .display_category = 2,
+                // The group of the soundings (S-52 14.2, and Sounding.lua). With
+                // group 0, no mariner could turn them off by their group.
+                .vg = 33010,
                 .class = if (cell.native) pickClass(cell.*, f, fi) else "SOUNDG",
+                .feature = @intCast(fi),
                 .s57_json = pickJson(a, cell.*, f, fi, fopts.pick_attrs),
+                .lnam = lnamProp(a, f, fopts.feature_links),
+                .lnam_refs = lnamRefsProp(a, f, fopts.feature_links),
                 .cell_name = if (fopts.pick_attrs) cell.name else "",
                 .scamin = effScamin(f, opts),
                 .band = fopts.band,
@@ -2887,11 +3396,9 @@ fn appendCellFeatures(
             try emitSoundings(a, cell.*, f, smeta, z, x, y, tb, surf);
             continue;
         }
-        if (f.objl == 163) {
-            if (try symins.buildSyminsPortrayal(a, f)) |sp| {
-                try processFeatureParsed(a, cell.*, f, fi, geo, geo_world, sp, &.{}, 2, 2, 2, z, x, y, tb, box, fopts, surf);
-                continue;
-            }
+        if (try newObjectDrawing(a, f)) |sp| {
+            try processFeatureParsed(a, cell.*, f, fi, geo, geo_world, sp, &.{}, 2, 2, 2, z, x, y, tb, box, fopts, surf);
+            continue;
         }
         const stream: ?[]const u8 = if (portrayal) |pp| (if (fi < pp.len) pp[fi] else null) else null;
         const errored = stream != null and std.mem.startsWith(u8, stream.?, "ERROR:");
@@ -2905,6 +3412,10 @@ fn appendCellFeatures(
                     if (fi < p.streams.len) try nat_streams.append(a, .{ .lang = p.lang, .stream = p.streams[fi] });
                 }
                 const national: []const LangStream = nat_streams.items;
+                // The limit of the cell on a direction of buoyage, for the
+                // meta-bounds view alone: it has no viewing group.
+                if (f.objl == 306 and !fopts.suppress_lines and cell.needsDrawableBoundary(f))
+                    try emitMaskedBoundary(a, cell.*, f, fallbackMeta(a, cell.*, f, fi, 12, fopts), z, x, y, tb, box, fopts.detail, surf);
                 try processFeatureInstr(a, cell.*, f, fi, geo, geo_world, s, plain, simplified, lights, national, z, x, y, tb, box, fopts, surf);
                 continue;
             }
@@ -2919,14 +3430,6 @@ fn appendCellFeatures(
         }
         if (f.objl == 306 and f.prim == 3) {
             try emitNavSystemFallback(a, cell.*, f, fi, geo, z, x, y, tb, box, fopts, surf);
-            continue;
-        }
-        // "Unknown feature -> ?" fallback: only for S-57 cells, where an object class
-        // with no S-101 mapping was never portrayed. A NATIVE S-101 feature always has
-        // a valid class (it came from the dataset's own FTCS table); a null/empty
-        // portrayal stream there means the rule ran and emitted nothing, not "unknown".
-        if (!cell.native and f.objl != s57.OBJL_TOPMAR and adapter.resolveClass(f) == null) {
-            if (!fopts.suppress_points) try emitCentredSymbol(a, cell.*, f, fi, geo, "QUESMRK1", 6, 1, z, x, y, tb, fopts, surf);
             continue;
         }
         if (errored) continue;
@@ -2951,6 +3454,7 @@ fn appendCellFeatures(
             }
             if (rings.items.len == 0) continue;
             const parts = try mvt.orientAreaRings(a, rings.items);
+            if (parts.len == 0) continue; // the tile is inside a hole
             var aprops = std.ArrayList(mvt.Prop).empty;
             try aprops.append(a, .{ .key = "class", .value = .{ .string = cls.name } });
             try aprops.append(a, .{ .key = "color_token", .value = .{ .string = cls.color } });
@@ -3132,6 +3636,16 @@ test "featureScamin reads s57 attr 133" {
     try std.testing.expectEqual(@as(?i64, null), featureScamin(without));
 }
 
+test "the size of a name does not change when a bake raises its scale minimum" {
+    const attrs = [_]s57.Attr{.{ .code = ATTR_SCAMIN, .value = "17999" }};
+    const f = s57.Feature{ .rcnm = 100, .rcid = 1, .prim = 3, .objl = 119, .attrs = &attrs };
+    const rule = instructions.Text{ .text = "Severn River", .color = "CHBLK", .font_size = 10 };
+    const from_chart = textStyleFor(rule, f, .{ .class = "SEAARE", .scamin = 17999 });
+    const from_bake = textStyleFor(rule, f, .{ .class = "SEAARE", .scamin = 90000 });
+    try std.testing.expectEqual(@as(f64, 12), from_chart.font_size);
+    try std.testing.expectEqual(from_chart.font_size, from_bake.font_size);
+}
+
 test "processFeatureInstr routes SCAMIN point to the bucket + carries display_priority/scamin" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -3171,6 +3685,33 @@ test "processFeatureInstr routes SCAMIN point to the bucket + carries display_pr
     try std.testing.expectEqual(@as(i64, 7), findProp(ms.points_scamin.items[0].properties, "display_priority").?.int);
     try std.testing.expectEqual(@as(i64, 22000), findProp(ms.points_scamin.items[0].properties, "scamin").?.int);
 
+    // A danger in safe water: the rule gives an infinite ScaleMinimum, so the SCAMIN of
+    // the feature does not count. It keeps its SCAMIN in shallow water.
+    var danger = TileSurface.init(a, .mvt);
+    try processFeatureInstr(a, cell, f_sc, 0, null, null, "ScaleMinimum:22000;ViewingGroup:14010;ScaleMinimum:2147483647;PointInstruction:ISODGR01", null, null, null, &.{}, 0, 0, 0, tb, box, .{}, danger.asSurface());
+    try std.testing.expectEqual(@as(usize, 1), danger.points.items.len);
+    try std.testing.expectEqual(@as(usize, 0), danger.points_scamin.items.len);
+    try std.testing.expectEqual(@as(?mvt.Value, null), findProp(danger.points.items[0].properties, "scamin"));
+    try processFeatureInstr(a, cell, f_sc, 0, null, null, "ScaleMinimum:22000;ViewingGroup:24020;PointInstruction:ISODGR01", null, null, null, &.{}, 0, 0, 0, tb, box, .{}, danger.asSurface());
+    try std.testing.expectEqual(@as(usize, 1), danger.points_scamin.items.len);
+
+    // The depth of a danger at an approximate position keeps the ring of the rule, and
+    // the symbol of the low accuracy goes to the points.
+    const f_doubt = s57.Feature{
+        .rcnm = 0,
+        .rcid = 3,
+        .prim = 1,
+        .objl = 86,
+        .refs = f_sc.refs,
+        .attrs = &.{.{ .code = s57.ATTR_VALSOU, .value = "5" }},
+    };
+    var doubt = TileSurface.init(a, .mvt);
+    try processFeatureInstr(a, cell, f_doubt, 0, null, null, "PointInstruction:SOUNDSC3;PointInstruction:SOUNDS15;PointInstruction:LOWACC01", null, null, null, &.{}, 0, 0, 0, tb, box, .{}, doubt.asSurface());
+    try std.testing.expectEqual(@as(usize, 1), doubt.points.items.len);
+    try std.testing.expectEqualStrings("SOUNDSC3,SOUNDS15", findProp(doubt.soundings.items[0].properties, "sym_s").?.string);
+    try processFeatureInstr(a, cell, f_doubt, 0, null, null, "PointInstruction:SOUNDS15", null, null, null, &.{}, 0, 0, 0, tb, box, .{}, doubt.asSurface());
+    try std.testing.expectEqualStrings("SOUNDS15", findProp(doubt.soundings.items[1].properties, "sym_s").?.string);
+
     // No SCAMIN -> base point_symbols layer, display_priority default 0, no scamin.
     const f_base = s57.Feature{
         .rcnm = 0,
@@ -3193,6 +3734,39 @@ test "processFeatureInstr routes SCAMIN point to the bucket + carries display_pr
     try std.testing.expectEqual(@as(usize, 2), ms.points.items.len);
     try std.testing.expectEqual(@as(?mvt.Value, null), findProp(ms.points.items[0].properties, "scamin"));
     try std.testing.expectEqual(@as(i64, 22000), findProp(ms.points.items[1].properties, "scamin").?.int);
+}
+
+test "a symbol has its second viewing group in the tile" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cell = s57.Cell{
+        .params = .{},
+        .vectors = &.{},
+        .features = &.{},
+        .nodes = std.AutoHashMap(u64, s57.LonLat).init(gpa),
+        .edges = std.AutoHashMap(u32, usize).init(gpa),
+        .sounding_vecs = std.AutoHashMap(u64, usize).init(gpa),
+        .arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    defer cell.deinit();
+    try cell.nodes.put((@as(u64, s57.RCNM_VI) << 32) | 1, s57.LonLat.init(0, 0));
+    const f = s57.Feature{
+        .rcnm = 100,
+        .rcid = 1,
+        .prim = 1,
+        .objl = 17,
+        .refs = &.{.{ .name = .{ .rcnm = s57.RCNM_VI, .rcid = 1 }, .ornt = 255 }},
+    };
+    var ms = TileSurface.init(a, .mvt);
+    const box = tile.Box.default(tile.EXTENT, tile.BUFFER);
+    try processFeatureInstr(a, cell, f, 0, null, null, "ViewingGroup:27010;PointInstruction:BOYCAN01;" ++
+        "ViewingGroup:27010,27050;PointInstruction:TOPMAR13", null, null, null, &.{}, 0, 0, 0, .{ -1, -1, 1, 1 }, box, .{}, ms.asSurface());
+    try std.testing.expectEqual(@as(usize, 2), ms.points.items.len);
+    try std.testing.expectEqual(@as(?mvt.Value, null), findProp(ms.points.items[0].properties, "vg2"));
+    try std.testing.expectEqual(@as(i64, 27010), findProp(ms.points.items[1].properties, "vg").?.int);
+    try std.testing.expectEqual(@as(i64, 27050), findProp(ms.points.items[1].properties, "vg2").?.int);
 }
 
 test "variantDiffers: absent/errored/identical = common, real change = split" {
@@ -3243,6 +3817,70 @@ test "processFeatureInstr tags pts 0/1 when a point's simplified symbol differs"
     try std.testing.expectEqual(@as(?mvt.Value, null), findProp(ms.points.items[0].properties, "bnd"));
 }
 
+test "a data-quality zone has its depth range in the tile" {
+    const quality = s57.Feature{ .rcnm = 100, .rcid = 1, .prim = 3, .objl = 308, .attrs = &.{.{ .code = s57.ATTR_DRVAL2, .value = "10" }} };
+    const r = zoneRange("M_QUAL", quality).?;
+    try std.testing.expect(r.lo == -std.math.inf(f64) and r.hi == 10);
+    try std.testing.expect(zoneRange("DEPARE", quality) == null);
+    try std.testing.expect(zoneRange("M_QUAL", .{ .rcnm = 100, .rcid = 1, .prim = 3, .objl = 308 }) == null);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var props = std.ArrayList(mvt.Prop).empty;
+    try appendMeta(arena.allocator(), &props, .{ .display_priority = 12, .zone = r });
+    try std.testing.expectEqual(@as(f64, 10), findProp(props.items, "zone_hi").?.double);
+    try std.testing.expectEqual(@as(?mvt.Value, null), findProp(props.items, "zone_lo"));
+}
+
+test "a line on some edges of a feature is on those edges alone" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Three edges from west to east. Two of three have a low accuracy, so a
+    // line on the whole feature is dashed.
+    var vectors: [3]s57.VectorRecord = undefined;
+    var cell = s57.Cell{
+        .params = .{},
+        .vectors = &vectors,
+        .features = &.{},
+        .nodes = std.AutoHashMap(u64, s57.LonLat).init(gpa),
+        .edges = std.AutoHashMap(u32, usize).init(gpa),
+        .sounding_vecs = std.AutoHashMap(u64, usize).init(gpa),
+        .arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    defer cell.deinit();
+    var refs: [3]s57.SpatialRef = undefined;
+    for (0..4) |i| try cell.nodes.put((@as(u64, s57.RCNM_VC) << 32) | (i + 1), s57.LonLat.init(-90 + 45 * @as(f64, @floatFromInt(i)), 0));
+    for (0..3) |i| {
+        const n: u32 = @intCast(i);
+        vectors[i] = .{ .rcnm = s57.RCNM_VE, .rcid = n + 7, .points = &.{}, .soundings = &.{}, .begin_node = n + 1, .end_node = n + 2, .quapos = if (i == 1) 1 else 4 };
+        try cell.edges.put(n + 7, i);
+        refs[i] = .{ .name = .{ .rcnm = s57.RCNM_VE, .rcid = n + 7 }, .ornt = 1 };
+    }
+    const f = s57.Feature{ .rcnm = 100, .rcid = 1, .prim = 2, .objl = 30, .refs = &refs };
+    var ms = TileSurface.init(a, .mvt);
+    const box = tile.Box.default(tile.EXTENT, tile.BUFFER);
+    const tb = [4]f64{ -180, -80, 180, 80 };
+    try processFeatureInstr(a, cell, f, 0, null, null, "SpatialReference:7#E;LineStyle:_simple_,5.4,1,CHBLK;LineInstruction:_simple_;ClearGeometry;" ++
+        "SpatialReference:8#E;LineStyle:_simple_,,1,CSTLN;LineInstruction:_simple_;ClearGeometry;" ++
+        "SpatialReference:9#E;LineStyle:_simple_,5.4,1,CHBLK;LineInstruction:_simple_;ClearGeometry", null, null, null, &.{}, 0, 0, 0, tb, box, .{}, ms.asSurface());
+    const Want = struct { color: []const u8, dash: []const u8, from: i32, to: i32 };
+    const want = [_]Want{
+        .{ .color = "CHBLK", .dash = "dashed", .from = 1024, .to = 1536 },
+        .{ .color = "CHBLK", .dash = "dashed", .from = 2048, .to = 2560 },
+        .{ .color = "CSTLN", .dash = "solid", .from = 1536, .to = 2048 },
+    };
+    try std.testing.expectEqual(want.len, ms.lines.items.len);
+    for (want, ms.lines.items) |w, l| {
+        try std.testing.expectEqualStrings(w.color, findProp(l.properties, "color_token").?.string);
+        try std.testing.expectEqualStrings(w.dash, findProp(l.properties, "dash").?.string);
+        try std.testing.expectEqual(@as(usize, 1), l.parts.len);
+        try std.testing.expectEqual(w.from, l.parts[0][0].x);
+        try std.testing.expectEqual(w.to, l.parts[0][l.parts[0].len - 1].x);
+    }
+}
+
 test "processFeatureInstr tags bnd 1/0 when an area's plain boundary differs" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -3291,6 +3929,18 @@ test "processFeatureInstr tags bnd 1/0 when an area's plain boundary differs" {
     try std.testing.expectEqual(@as(usize, 2), ms.lines.items.len);
     try std.testing.expectEqual(@as(i64, 1), findProp(ms.lines.items[0].properties, "bnd").?.int);
     try std.testing.expectEqual(@as(i64, 0), findProp(ms.lines.items[1].properties, "bnd").?.int);
+
+    // Each item has the priority of its own section: a name (24) does not lift
+    // the fill (3) of its area over the objects on the area.
+    ms.areas.clearRetainingCapacity();
+    ms.lines.clearRetainingCapacity();
+    const named = "DrawingPriority:3;ColorFill:LANDA;DrawingPriority:12;DisplayPlane:OverRadar;LineStyle:_simple_,,1,CSTLN;LineInstruction:_simple_;" ++
+        "DrawingPriority:24;DisplayPlane:UnderRadar;TextInstruction:Big Island";
+    try processFeatureInstr(a, cell, f, 0, geo_one, null, named, null, null, null, &.{}, 0, 0, 0, tb, box, .{}, surf);
+    try std.testing.expectEqual(@as(i64, 3), findProp(ms.areas.items[0].properties, "display_priority").?.int);
+    try std.testing.expectEqual(@as(i64, 12), findProp(ms.lines.items[0].properties, "display_priority").?.int);
+    try std.testing.expectEqual(@as(i64, 1), findProp(ms.lines.items[0].properties, "display_plane").?.int);
+    try std.testing.expectEqual(@as(i64, 24), findProp(ms.texts.items[0].properties, "display_priority").?.int);
 }
 
 test "detailAt: generalize only BELOW the chart's own band window" {
@@ -3542,7 +4192,7 @@ test "endScene v3: ls_style lines split into per-style source-layers" {
     try std.testing.expect(have_lines and have_cbl and have_ach);
 }
 
-test "augmentV3: vz/ep/lt/iso/mq/lsk precomputes" {
+test "augmentV3: vz/ep/lt/mq/lsk precomputes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3565,7 +4215,7 @@ test "augmentV3: vz/ep/lt/iso/mq/lsk precomputes" {
     try std.testing.expectEqual(@as(i64, 1), findP(pts[0].properties, "lt").?.int);
     try std.testing.expectEqual(@as(i64, 24), findP(pts[0].properties, "ep").?.int);
 
-    // A danger class folds to the ep 19 deviation; ISODGR01 carries iso.
+    // A danger class folds to the ep 19 deviation.
     var dgr = [_]mvt.Feature{.{ .geom_type = .point, .parts = &.{}, .properties = &.{
         .{ .key = "class", .value = .{ .string = "WRECKS" } },
         .{ .key = "symbol_name", .value = .{ .string = "ISODGR01" } },
@@ -3573,7 +4223,6 @@ test "augmentV3: vz/ep/lt/iso/mq/lsk precomputes" {
     } }};
     try augmentV3(a, &dgr, .point, 0);
     try std.testing.expectEqual(@as(i64, 19), findP(dgr[0].properties, "ep").?.int);
-    try std.testing.expectEqual(@as(i64, 1), findP(dgr[0].properties, "iso").?.int);
     try std.testing.expectEqual(@as(?mvt.Value, null), findP(dgr[0].properties, "lt"));
 
     // A line: lsk = priority*1000 - width; M_QUAL carries mq.
@@ -3599,6 +4248,35 @@ test "augmentV3: vz/ep/lt/iso/mq/lsk precomputes" {
     } }};
     try augmentV3(a, &other, .area, 0);
     try std.testing.expectEqual(@as(?mvt.Value, null), findP(other[0].properties, "mq"));
+}
+
+test "a tile has the readable text of a label, and the text of the rule when it differs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cell = s57.Cell{ .params = .{}, .vectors = &.{}, .features = &.{}, .nodes = .init(a), .edges = .init(a), .sounding_vecs = .init(a), .arena = std.heap.ArenaAllocator.init(a) };
+    try cell.nodes.put((@as(u64, s57.RCNM_VI) << 32) | 1, s57.LonLat.init(0, 0));
+    const tb = [4]f64{ -1, -1, 1, 1 };
+    const box = tile.Box.default(tile.EXTENT, tile.BUFFER);
+    const national = [_]LangStream{.{ .lang = "und", .stream = "TextInstruction:by Sechs" }};
+    const cases = [_]struct { objl: u16, rule: []const u8, text: []const u8, official: ?[]const u8 }{
+        .{ .objl = 17, .rule = "by Six", .text = "Six", .official = "by Six" }, // BOYLAT
+        .{ .objl = 121, .rule = "S M", .text = "sand mud", .official = "S M" }, // SBDARE
+        .{ .objl = 75, .rule = "F W 5M", .text = "F W 5M", .official = null }, // LIGHTS
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.rule});
+        var ms = TileSurface.init(a, .mvt);
+        const f = s57.Feature{ .rcnm = 0, .rcid = 1, .prim = 1, .objl = c.objl, .refs = &.{.{ .name = .{ .rcnm = s57.RCNM_VI, .rcid = 1 }, .ornt = 255 }} };
+        const stream = try std.fmt.allocPrint(a, "TextInstruction:{s}", .{c.rule});
+        try processFeatureInstr(a, cell, f, 0, null, null, stream, null, null, null, &national, 0, 0, 0, tb, box, .{}, ms.asSurface());
+        const props = ms.texts.items[0].properties;
+        try std.testing.expectEqualStrings(c.text, findProp(props, "text").?.string);
+        const official = findProp(props, "text_official");
+        if (c.official) |want| try std.testing.expectEqualStrings(want, official.?.string) else try std.testing.expectEqual(null, official);
+        try std.testing.expectEqualStrings("Sechs", findProp(props, "text_und").?.string);
+        try std.testing.expectEqualStrings("by Sechs", findProp(props, "text_official_und").?.string);
+    }
 }
 
 test "nationalTexts reports the languages whose pass changed the label" {
@@ -3642,13 +4320,13 @@ test "nationalFor prefers the mariner's language and falls back to und" {
 
 test "metadataJson states the chart's languages" {
     const a = std.testing.allocator;
-    const with = try metadataJson(a, &.{}, &.{ "und", "zho" }, null, null);
+    const with = try metadataJson(a, &.{}, &.{ "und", "zho" }, null, null, null);
     defer a.free(with);
     try std.testing.expect(std.mem.indexOf(u8, with, "\"languages\":[\"und\",\"zho\"]") != null);
 
     // A chart naming every feature in English states none, and the key is left
     // out rather than written empty.
-    const without = try metadataJson(a, &.{}, &.{}, null, null);
+    const without = try metadataJson(a, &.{}, &.{}, null, null, null);
     defer a.free(without);
     try std.testing.expect(std.mem.indexOf(u8, without, "languages") == null);
 }

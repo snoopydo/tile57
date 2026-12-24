@@ -6,6 +6,8 @@ exec tclsh "$0" "$@"
 #
 #   scripts/catalogue-cases.sh select -catalog DIR ENC_DIR... [-o FILE]
 #   scripts/catalogue-cases.sh build [-o OUT] [-cache DIR] [-j N]
+#   scripts/catalogue-cases.sh fetch [-cache DIR]
+#   scripts/catalogue-cases.sh charts ENC_ROOT OUT
 #
 # select runs rarely, on a machine with a large set of charts. It runs
 # `tile57 cases index` on each `.000` under the ENC_DIRs, and picks a small
@@ -35,6 +37,15 @@ exec tclsh "$0" "$@"
 # A symbol that is drawn only inside a line style or a pattern gets the
 # cases of that line style or pattern, marked "in": the ID of the
 # container.
+#
+# fetch does only the downloads of build. The docs workflow runs it first,
+# and the zips are part of the key of the cases in its cache
+# (scripts/docs-parts.sh).
+#
+# build also copies the source charts of docs/catalogue/inspector-charts.json
+# to the output folder, and writes charts.json with the ones that are there.
+# The Inspector of the symbology app shows them. charts does only this part,
+# from a folder of unpacked charts.
 #
 # Environment: TILE57 is the tile57 program (default zig-out/bin/tile57).
 
@@ -456,28 +467,13 @@ proc bandMax {scale} {
 
 # ---- build ----------------------------------------------------------------
 
-proc build {argv} {
-    global root env noaa tile57 need viewW viewH
-    set out [file join $root zig-out catalogue]
-    set cache [expr {[info exists env(CATALOGUE_CACHE)] && $env(CATALOGUE_CACHE) ne "" ? $env(CATALOGUE_CACHE) : [file join $env(HOME) .cache tile57-catalogue]}]
-    set manifest [file join $root docs catalogue cases-manifest.json]
-    set jobs 4
-    for {set i 0} {$i < [llength $argv]} {incr i} {
-        set a [lindex $argv $i]
-        switch -- $a {
-            -o {set out [lindex $argv [incr i]]}
-            -cache {set cache [lindex $argv [incr i]]}
-            -j {set jobs [lindex $argv [incr i]]}
-            -manifest {set manifest [lindex $argv [incr i]]}
-            default {die "use: build ?-o OUT? ?-cache DIR? ?-j N? ?-manifest FILE?"}
-        }
-    }
-    if {![file executable $tile57]} {die "no program $tile57: run zig build, or set TILE57"}
-    lassign [readManifest $manifest] charts items
+# Downloads each zip of the charts that NOAA changed into the folder zips of
+# the cache, and unpacks it into the folder enc.
+proc download {charts cache} {
+    global noaa
     set zips [file join $cache zips]
     set enc [file join $cache enc]
     file mkdir $zips $enc
-    # 1. Download each zip that NOAA changed, and unpack it.
     set got 0
     foreach c $charts {
         set name [lindex $c 0]
@@ -497,6 +493,43 @@ proc build {argv} {
         }
     }
     log "[llength $charts] charts, $got downloaded"
+}
+
+proc fetch {argv} {
+    global root env
+    set cache [expr {[info exists env(CATALOGUE_CACHE)] && $env(CATALOGUE_CACHE) ne "" ? $env(CATALOGUE_CACHE) : [file join $env(HOME) .cache tile57-catalogue]}]
+    set manifest [file join $root docs catalogue cases-manifest.json]
+    for {set i 0} {$i < [llength $argv]} {incr i} {
+        switch -- [lindex $argv $i] {
+            -cache {set cache [lindex $argv [incr i]]}
+            -manifest {set manifest [lindex $argv [incr i]]}
+            default {die "use: fetch ?-cache DIR? ?-manifest FILE?"}
+        }
+    }
+    download [lindex [readManifest $manifest] 0] $cache
+}
+
+proc build {argv} {
+    global root env noaa tile57 need viewW viewH
+    set out [file join $root zig-out catalogue]
+    set cache [expr {[info exists env(CATALOGUE_CACHE)] && $env(CATALOGUE_CACHE) ne "" ? $env(CATALOGUE_CACHE) : [file join $env(HOME) .cache tile57-catalogue]}]
+    set manifest [file join $root docs catalogue cases-manifest.json]
+    set jobs 4
+    for {set i 0} {$i < [llength $argv]} {incr i} {
+        set a [lindex $argv $i]
+        switch -- $a {
+            -o {set out [lindex $argv [incr i]]}
+            -cache {set cache [lindex $argv [incr i]]}
+            -j {set jobs [lindex $argv [incr i]]}
+            -manifest {set manifest [lindex $argv [incr i]]}
+            default {die "use: build ?-o OUT? ?-cache DIR? ?-j N? ?-manifest FILE?"}
+        }
+    }
+    if {![file executable $tile57]} {die "no program $tile57: run zig build, or set TILE57"}
+    lassign [readManifest $manifest] charts items
+    set enc [file join $cache enc]
+    # 1. Download each zip that NOAA changed, and unpack it.
+    download $charts $cache
     # 2. Bake them.
     set bake [file join $cache bake]
     exec -ignorestderr $tile57 bake [file join $enc ENC_ROOT] -o $bake -j $jobs >@ stdout
@@ -620,10 +653,39 @@ proc build {argv} {
     puts $ch "\[\n[join $rows ",\n"]\n\]"
     close $ch
     log "[dict size $tiles] archives, $ntiles tiles, [format %.1f [expr {$bytes / 1e6}]] MB in $out"
+    inspectorCharts [file join $enc ENC_ROOT] $out
+}
+
+# The source charts of the Inspector: a copy of each chart of
+# inspector-charts.json, and charts.json with the ones that are there. The
+# rules need the features of the source, which an archive does not have. The
+# copy is the base file of the edition, with no update.
+proc inspectorCharts {enc out} {
+    global root
+    foreach f [glob -nocomplain -directory $out *.000] {file delete $f}
+    set ch [open [file join $root docs catalogue inspector-charts.json]]
+    set text [read $ch]
+    close $ch
+    set rows {}
+    set bytes 0
+    foreach line [split $text \n] {
+        if {![regexp {^\s*(\{"name": "(\w+)".*\}),?$} $line -> row name]} continue
+        set src [file join $enc $name $name.000]
+        if {![file exists $src]} {log "no source chart $name for the Inspector"; continue}
+        file copy -force $src [file join $out $name.000]
+        incr bytes [file size $src]
+        lappend rows "    $row"
+    }
+    set ch [open [file join $out charts.json] w]
+    puts $ch "\{\n  \"charts\": \[\n[join $rows ",\n"]\n  \]\n\}"
+    close $ch
+    log "[llength $rows] source charts, [format %.1f [expr {$bytes / 1e6}]] MB in $out"
 }
 
 switch -- [lindex $argv 0] {
     select {select [lrange $argv 1 end]}
     build {build [lrange $argv 1 end]}
-    default {die "use: catalogue-cases.sh select|build ..."}
+    fetch {fetch [lrange $argv 1 end]}
+    charts {inspectorCharts {*}[lrange $argv 1 2]}
+    default {die "use: catalogue-cases.sh select|build|fetch|charts ..."}
 }

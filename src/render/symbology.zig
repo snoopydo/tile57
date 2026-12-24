@@ -18,7 +18,7 @@ const chart = @import("../chart.zig");
 const rs = render.surface;
 const linestyle = scene.linestyle;
 
-/// The symbol scale of the S-52 screen pitch.
+/// The symbol scale of the engine.
 pub const SYMBOL_SCALE = render.sndfrm.SYMBOL_SCALE;
 /// Canvas px per millimetre at a size scale of 1.
 pub const PX_PER_MM: f64 = SYMBOL_SCALE * 100.0;
@@ -26,6 +26,11 @@ pub const PX_PER_MM: f64 = SYMBOL_SCALE * 100.0;
 pub const MAX_PX: u32 = 4096;
 /// The largest pixel ratio.
 pub const MAX_PIXEL_RATIO: f64 = 16;
+/// The largest side of a pattern cell, in device px. The symbol store of the
+/// engine draws no larger cell. Above it, `png` gives PatternTooLarge. The
+/// sweep test of the patterns in api_test.zig keeps this number and the cap
+/// of the store equal.
+pub const MAX_PATTERN_CELL_PX: u32 = 854;
 
 pub const Palette = render.resolve.PaletteId;
 
@@ -57,6 +62,10 @@ pub const Params = struct {
     curve: f64 = 0,
     /// Line style: the direction of the line, in degrees clockwise from east.
     angle_deg: f64 = 0,
+    /// Line style: the chord of the line, in CSS px. A line that goes past the
+    /// margin of the box is drawn smaller. 0 gives the longest chord that
+    /// stays inside the box at this angle.
+    length_px: f64 = 0,
     /// Pattern: the origin of the pattern lattice, in CSS px from the corner.
     phase_x: f64 = 0,
     phase_y: f64 = 0,
@@ -69,17 +78,34 @@ pub const ParamsError = error{InvalidParams};
 
 /// Check `p`: each number is finite, the box is 1 to MAX_PX on each side,
 /// the pixel ratio is above 0 and at most MAX_PIXEL_RATIO, the scale is above
-/// 0 and at most 64, and the curve is from -1 to 1.
+/// 0 and at most 64, the curve is from -1 to 1, and the length is 0 to MAX_PX.
+/// `fault` gives the reason.
 pub fn check(p: Params) ParamsError!void {
-    const nums = [_]f64{ p.pixel_ratio, p.scale, p.rotation_deg, p.curve, p.angle_deg, p.phase_x, p.phase_y };
-    for (nums) |v| if (!std.math.isFinite(v)) return error.InvalidParams;
-    if (p.px_w == 0 or p.px_h == 0 or p.px_w > MAX_PX or p.px_h > MAX_PX) return error.InvalidParams;
-    if (!(p.pixel_ratio > 0) or p.pixel_ratio > MAX_PIXEL_RATIO) return error.InvalidParams;
-    if (!(p.scale > 0) or p.scale > 64) return error.InvalidParams;
-    if (p.curve < -1 or p.curve > 1) return error.InvalidParams;
+    var buf: [160]u8 = undefined;
+    if (paramsFault(&buf, p) != null) return error.InvalidParams;
+}
+
+/// The reason that `p` fails `check`, with the field and its limit, in
+/// `buf`. Null when `p` passes.
+fn paramsFault(buf: []u8, p: Params) ?[]const u8 {
+    const names = [_][]const u8{ "pixel_ratio", "scale", "rotation_deg", "curve", "angle_deg", "length_px", "phase_x", "phase_y" };
+    const nums = [_]f64{ p.pixel_ratio, p.scale, p.rotation_deg, p.curve, p.angle_deg, p.length_px, p.phase_x, p.phase_y };
+    for (names, nums) |n, v| if (!std.math.isFinite(v)) return say(buf, "{s} is not a finite number", .{n});
+    if (p.px_w == 0 or p.px_w > MAX_PX) return say(buf, "the width px_w is {d} px; it must be 1 to {d} px", .{ p.px_w, MAX_PX });
+    if (p.px_h == 0 or p.px_h > MAX_PX) return say(buf, "the height px_h is {d} px; it must be 1 to {d} px", .{ p.px_h, MAX_PX });
+    if (!(p.pixel_ratio > 0) or p.pixel_ratio > MAX_PIXEL_RATIO) return say(buf, "pixel_ratio is {d}; it must be above 0 and at most {d}", .{ p.pixel_ratio, MAX_PIXEL_RATIO });
+    if (!(p.scale > 0) or p.scale > 64) return say(buf, "scale is {d}; it must be above 0 and at most 64", .{p.scale});
+    if (p.curve < -1 or p.curve > 1) return say(buf, "curve is {d}; it must be from -1 to 1", .{p.curve});
+    if (p.length_px < 0 or p.length_px > MAX_PX) return say(buf, "length_px is {d}; it must be 0 to {d} px", .{ p.length_px, MAX_PX });
     const w = @as(f64, @floatFromInt(p.px_w)) * p.pixel_ratio;
     const h = @as(f64, @floatFromInt(p.px_h)) * p.pixel_ratio;
-    if (w > MAX_PX or h > MAX_PX or w < 1 or h < 1) return error.InvalidParams;
+    if (w > MAX_PX or w < 1) return say(buf, "px_w * pixel_ratio is {d} px; it must be 1 to {d} px", .{ w, MAX_PX });
+    if (h > MAX_PX or h < 1) return say(buf, "px_h * pixel_ratio is {d} px; it must be 1 to {d} px", .{ h, MAX_PX });
+    return null;
+}
+
+fn say(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch "a parameter is out of range";
 }
 
 // ---- The shared drawing ----------------------------------------------------
@@ -162,7 +188,7 @@ pub fn drawPatternBox(a: std.mem.Allocator, ps: *render.pixel.PixelSurface, stor
 /// Draw the line style `id` along `line`, in canvas px. A style in the
 /// complex line style table walks its period at `size_scale`. Any other style
 /// is one stroke with the pen of `xml`, or with `fallback` when `xml` has none.
-pub fn drawLinestyle(a: std.mem.Allocator, ps: *render.pixel.PixelSurface, upp: f64, id: []const u8, xml: []const u8, line: []const [2]f64, size_scale: f64, px_per_mm: f64, fallback: []const u8) !void {
+pub fn drawLinestyle(a: std.mem.Allocator, ps: *render.pixel.PixelSurface, upp: f64, id: []const u8, xml: []const u8, line: []const [2]f64, size_scale: f64, fallback: []const u8) !void {
     if (line.len < 2) return;
     const sf = ps.asSurface();
     const m = rs.FeatureMeta{ .display_category = 0 };
@@ -186,7 +212,7 @@ pub fn drawLinestyle(a: std.mem.Allocator, ps: *render.pixel.PixelSurface, upp: 
         // A style with no repeat interval: one stroke with its pen.
         const parsed = style.parseLineStyle(a, xml) catch style.ParsedLine{};
         const pen = if (parsed.pen_color.len > 0) parsed.pen_color else fallback;
-        const w = @max(parsed.pen_width * px_per_mm, 0.9);
+        const w = @max(parsed.pen_width * PX_PER_MM, 0.9); // strokeLine applies the device scale
         const tp = try a.alloc(rs.TilePoint, line.len);
         for (line, 0..) |p, i| tp[i] = pt(upp, p[0], p[1]);
         const lines = [_][]const rs.TilePoint{tp};
@@ -203,18 +229,63 @@ fn findEmbedded(entries: anytype, id: []const u8) ?[]const u8 {
     return null;
 }
 
-pub const PngError = error{ InvalidParams, OutOfMemory, RenderFailed };
+pub const PngError = error{ InvalidParams, OutOfMemory, PatternTooLarge, RenderFailed };
 
 /// The PNG of one catalogue item, drawn by the pixel path of the engine.
 /// Gives null when the catalogue has no item with that kind and ID. The PNG
-/// is owned by `alloc`. RenderFailed: the catalogue or the colour profile in
-/// the library does not load, or the drawing fails.
+/// is owned by `alloc`. PatternTooLarge: the cell of the pattern at the
+/// scale and pixel ratio of `p` is over MAX_PATTERN_CELL_PX on a side.
+/// RenderFailed: the catalogue or the colour profile in the library does not
+/// load, or the drawing fails. `fault` gives the text of each limit.
 pub fn png(alloc: std.mem.Allocator, item: Item, p: Params) PngError!?[]u8 {
     try check(p);
     return drawPng(alloc, item, p) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
+        error.PatternTooLarge => error.PatternTooLarge,
         else => error.RenderFailed,
     };
+}
+
+/// The reason that `png` gives InvalidParams or PatternTooLarge, in `buf`:
+/// the field and its limit, or the pattern, its cell in device px, and the
+/// cap. Null when neither applies.
+pub fn fault(buf: []u8, item: Item, p: Params) ?[]const u8 {
+    if (paramsFault(buf, p)) |text| return text;
+    if (item.kind != .pattern) return null;
+    const c = patternCellPx(item.id, p) orelse return null;
+    if (@max(c[0], c[1]) <= MAX_PATTERN_CELL_PX) return null;
+    return say(buf, "the cell of pattern {s} is {d} x {d} px; the cap is {d} px", .{ item.id, c[0], c[1], MAX_PATTERN_CELL_PX });
+}
+
+/// The lattice of an area fill: v1.x, v2.x, and v2.y, in mm.
+fn lattice(xml: []const u8) [3]f64 {
+    const v1 = tagText(xml, "v1") orelse "";
+    const v2 = tagText(xml, "v2") orelse "";
+    var out: [3]f64 = undefined;
+    for ([_]?[]const u8{ tagText(v1, "x"), tagText(v2, "x"), tagText(v2, "y") }, 0..) |t, i|
+        out[i] = std.fmt.parseFloat(f64, t orelse "0") catch 0;
+    return out;
+}
+
+/// The cell of the area fill pattern `id`, in mm: the width and the height.
+/// A staggered lattice repeats after two rows, so its cell is two rows high.
+/// Null when the catalogue has no such pattern.
+pub fn patternCell(id: []const u8) ?[2]f64 {
+    const l = lattice(findEmbedded(embedded.areafills, id) orelse return null);
+    const rows: f64 = if (@abs(l[1]) > 1e-6) 2 else 1;
+    return .{ l[0], l[2] * rows };
+}
+
+/// The cell of the pattern `id` in device px at the scale and pixel ratio of
+/// `p`, rounded as the symbol store rounds it. Null when the catalogue has no
+/// such pattern. `p` must pass `check`.
+pub fn patternCellPx(id: []const u8, p: Params) ?[2]u32 {
+    const l = lattice(findEmbedded(embedded.areafills, id) orelse return null);
+    const ppm: f64 = @as(f32, @floatCast(PX_PER_MM * p.scale * p.pixel_ratio));
+    const rows: u32 = if (@abs(l[1]) > 1e-6) 2 else 1;
+    const w: u32 = @intFromFloat(@max(@round(l[0] * ppm), 0));
+    const row: u32 = @intFromFloat(@max(@round(l[2] * ppm), 0));
+    return .{ w, row * rows };
 }
 
 fn drawPng(alloc: std.mem.Allocator, item: Item, p: Params) !?[]u8 {
@@ -279,19 +350,24 @@ fn drawPng(alloc: std.mem.Allocator, item: Item, p: Params) !?[]u8 {
         .pattern => {
             if (findEmbedded(embedded.areafills, item.id) == null) return null;
             const fit = try drawPatternBox(a, &ps, store, item.id, upp, 0, 0, wf, hf, PX_PER_MM * dev, 0, p.phase_x * r, p.phase_y * r);
-            if (fit == null) return null;
+            if (fit == null) {
+                const c = patternCellPx(item.id, p).?;
+                return if (@max(c[0], c[1]) > MAX_PATTERN_CELL_PX) error.PatternTooLarge else error.RenderFailed;
+            }
         },
         .linestyle => {
             const xml = findEmbedded(embedded.linestyles, item.id) orelse return null;
-            // The line spans the box less a margin, through its middle.
-            const margin = 12 * r;
+            // The line spans the box less a margin, through its middle. A small
+            // box has a smaller margin, so the line keeps a length above zero.
+            const mx = @min(12 * r, wf / 4);
+            const my = @min(12 * r, hf / 4);
             const ang = p.angle_deg * std.math.pi / 180.0;
             // The longest chord at this angle that stays inside the box.
             const ax = @abs(@cos(ang));
             const ay = @abs(@sin(ang));
-            const hx = if (ax > 1e-9) (wf / 2 - margin) / ax else std.math.inf(f64);
-            const hy = if (ay > 1e-9) (hf / 2 - margin) / ay else std.math.inf(f64);
-            const half_len = @max(@min(hx, hy), 1);
+            const hx = if (ax > 1e-9) (wf / 2 - mx) / ax else std.math.inf(f64);
+            const hy = if (ay > 1e-9) (hf / 2 - my) / ay else std.math.inf(f64);
+            const half_len = @max(if (p.length_px > 0) p.length_px * r / 2 else @min(hx, hy), 1);
             const n = 96;
             var pts: [n + 1][2]f64 = undefined;
             const ux = @cos(ang);
@@ -313,14 +389,14 @@ fn drawPng(alloc: std.mem.Allocator, item: Item, p: Params) !?[]u8 {
                 }
             }
             // A bent line can leave the box: shrink it to fit, and centre it.
-            const fx = (wf - 2 * margin) / @max(hi[0] - lo[0], 1e-9);
-            const fy = (hf - 2 * margin) / @max(hi[1] - lo[1], 1e-9);
+            const fx = (wf - 2 * mx) / @max(hi[0] - lo[0], 1e-9);
+            const fy = (hf - 2 * my) / @max(hi[1] - lo[1], 1e-9);
             const k = @min(1.0, @min(fx, fy));
             for (&pts) |*q| {
                 q[0] = wf / 2 + (q[0] - (lo[0] + hi[0]) / 2) * k;
                 q[1] = hf / 2 + (q[1] - (lo[1] + hi[1]) / 2) * k;
             }
-            try drawLinestyle(a, &ps, upp, item.id, xml, &pts, settings.size_scale, PX_PER_MM * dev, "CHBLK");
+            try drawLinestyle(a, &ps, upp, item.id, xml, &pts, settings.size_scale, "CHBLK");
         },
     }
     return try sf.endScene(alloc);
@@ -363,11 +439,14 @@ fn lessName(_: void, x: []const u8, y: []const u8) bool {
 ///     {"px_per_mm":N,
 ///      "symbols":[{"id","desc","bounds":[x0,y0,x1,y1]}],
 ///      "linestyles":[{"id","desc"}],
-///      "patterns":[{"id","desc"}],
+///      "patterns":[{"id","desc","cell":[w,h]}],
 ///      "colors":{"day":[{"token","desc","hex","rgb":[r,g,b]}],"dusk":[…],"night":[…]}}
 ///
 /// `px_per_mm` is the number of CSS px in one mm of an item at scale 1.
 /// `bounds` is the extent of the drawing of a symbol about its pivot, in mm.
+/// `cell` is the lattice cell of a pattern, in mm (`patternCell`). The cell
+/// in device px is cell * px_per_mm * scale * pixel ratio; above
+/// MAX_PATTERN_CELL_PX on a side, `png` gives PatternTooLarge.
 /// The JSON is owned by `alloc`.
 pub fn list(alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return buildList(alloc) catch |e| switch (e) {
@@ -415,6 +494,11 @@ fn buildList(alloc: std.mem.Allocator) ![]u8 {
             try js.write(e.name);
             try js.objectField("desc");
             try js.write(exposition(e.bytes));
+            if (comptime std.mem.eql(u8, kv[0], "patterns")) {
+                const c = patternCell(e.name).?;
+                try js.objectField("cell");
+                try js.write([2]f64{ @round(c[0] * 1e4) / 1e4, @round(c[1] * 1e4) / 1e4 });
+            }
             try js.endObject();
         }
         try js.endArray();
@@ -471,4 +555,6 @@ test "check rejects a number that is not finite and a box too large" {
     try std.testing.expectError(error.InvalidParams, check(.{ .pixel_ratio = 17 }));
     try std.testing.expectError(error.InvalidParams, check(.{ .px_w = 4096, .pixel_ratio = 2 }));
     try std.testing.expectError(error.InvalidParams, check(.{ .curve = 2 }));
+    try std.testing.expectError(error.InvalidParams, check(.{ .length_px = -1 }));
+    try std.testing.expectError(error.InvalidParams, check(.{ .length_px = MAX_PX + 1 }));
 }

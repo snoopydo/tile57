@@ -2,12 +2,12 @@
 
 The vector tiles of tile57 have a fixed set of layers and fields. The generated MapLibre style uses this schema, so the names are a contract. To rename a layer or a field, change the style generator (`src/style/maplibre.zig`) to match, and increase the version of the schema.
 
-The version of the schema is `tile57/2`. The tiles and the portrayal assets come from the same S-101 catalogue, and both have this `schema_version`. A renderer can refuse a schema that it does not read. A change of a layer name or a field key increases the version.
+The version of the schema is `tile57/4`. The tiles and the portrayal assets come from the same S-101 catalogue, and both have this `schema_version`. A renderer can refuse a schema that it does not read. A change of a layer name or a field key increases the version.
 
 Each tile has an extent of 4096 and a buffer of 64.
 
 > [!NOTE]
-> A tile has the same schema when it comes from a baked PMTiles archive and when the engine makes it live from a raw S-57 chart. The live path (`src/scene/`) writes the layers `areas`, `area_patterns`, `lines`, `point_symbols`, `soundings`, and `text`. A feature with SCAMIN (attribute 133) keeps it in the field `scamin`. Each feature has a `display_priority` for the S-52 order of fills. A DEPCNT line has `valdco`, the value of the contour, for the labels at the center of the line. This includes the drying line at 0 m. The same schema encodes as MLT or as MVT ([Architecture](architecture.md)).
+> A tile has the same schema when it comes from a baked PMTiles archive and when the engine makes it live from a raw S-57 chart. The live path (`src/scene/`) writes the layers `areas`, `area_patterns`, `lines`, `safety_contour`, `point_symbols`, `soundings`, and `text`. A feature with SCAMIN (attribute 133) keeps it in the field `scamin`. Each feature has a `display_priority` for the S-52 order of fills. A DEPCNT line has `valdco`, the value of the contour, for the labels at the center of the line. This includes the drying line at 0 m. The same schema encodes as MLT or as MVT ([Architecture](architecture.md)).
 
 ## A color is a name
 
@@ -46,14 +46,38 @@ Each feature has these fields, in each layer. The style and the pick report read
 | `class` | string | The acronym of the S-57 object class. |
 | `cell` | string | The stem of the source chart. |
 | `s57` | string | The full S-57 attribute set of the feature, as a JSON object, for the pick report. |
-| `display_priority` | int | The S-52 draw priority: the order of fills and strokes. |
+| `display_priority` | int | The S-52 draw priority: the order of fills and strokes. Each item has the priority of its own drawing instruction, and so the items of one chart feature can have different values. |
 | `cat` | int | The display category: base, standard, or other. |
 | `band` | int | The rank of the navigational band. |
-| `scamin` | int | The SCAMIN denominator N of 1:N. Only a feature with a SCAMIN has it. |
+| `scamin` | int | The SCAMIN denominator N of 1:N. Only a feature with a SCAMIN has it. An isolated danger in safe water has none. |
 
-The engine writes the gate fields `bnd`, `pts`, `plane`, `vg`, and the `date_*` keys only on the features that use them. The fields of each layer follow.
+The engine writes the gate fields `bnd`, `pts`, `plane`, `vg`, `vg2`, and the `date_*` keys only on the features that use them. `vg` is the viewing group of the feature. A symbol with a second viewing group has it in `vg2`: a topmark has 27050 there, a mark of low accuracy has 90011, and a mark of dates has 90022. A renderer must draw such a symbol only when both groups are on. The fields of each layer follow.
 
-## The six layers
+A zone of bathymetric data quality (`M_QUAL`) with a depth range also has `zone_lo` and `zone_hi`, the `DRVAL1` and the `DRVAL2` of the zone in meters. A renderer must draw the zone only when the safety contour of the mariner, rounded up to 0.1 m, is from `zone_lo` to `zone_hi`. A side with no limit has no field.
+
+### Dangers
+
+The S-101 rules of an obstruction, a wreck, and an underwater rock (`OBSTRN`, `WRECKS`, `UWTROC`) compare the depth of the danger, and the depth of the water around it, with the safety contour and the safety depth of the mariner. A bake runs the rules for each result that a setting can give. The tile has the marks of the danger one time for each result, in each layer, with these fields:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `danger` | int | The result that the mark belongs to: `0` each setting, `1` a danger below the safety contour or in unsafe water, `2` an isolated danger in safe water, `3` an isolated danger in unsafe water. |
+| `danger_lo` | number | The depth of the danger in meters: its sounding, or the depth that the converter derives for it. |
+| `danger_hi` | number | The depth of the water around the danger in meters. It is absent when the chart does not give it. The rules then take the water as safe. |
+| `danger_deep` | int | `1` for a danger below the safety depth, `0` for each other danger. It is present only when the two have different marks. |
+
+A renderer must select the marks with the safety contour S and the safety depth D of the mariner, and draw no others:
+
+- When `danger_lo` is more than S, the result is 1.
+- Otherwise, when `danger_hi` is S or more, or is absent, the result is 2.
+- Otherwise the result is 3 when the mariner shows the isolated dangers in unsafe water and `danger_hi` is 0 or more, and it is 1 when not.
+- A mark with `danger_deep` shows only when `danger_deep` is 1 and `danger_lo` is more than D, or when `danger_deep` is 0 and `danger_lo` is D or less.
+
+A tile of a version before `tile57/4` has no field `danger`. Its dangers are those of a safety contour of 30 m, and nothing in the tile tells which of them are isolated dangers for another contour. The renderers and the style of tile57 then show each danger that is not known to be deeper than the safety contour in the category Base, at each scale. Bake the chart again to get the correct symbols.
+
+The fields of each layer follow.
+
+## The layers
 
 ### areas
 
@@ -62,7 +86,7 @@ Filled polygons, such as depth areas and land.
 | Field | Type | Description |
 | --- | --- | --- |
 | `color_token` | string | The name of the fill color. |
-| `drval1`, `drval2` | number | The minimum and the maximum depth of a depth area (DEPARE, DRGARE). |
+| `drval1`, `drval2` | number | The minimum and the maximum depth of a depth area (DEPARE, DRGARE) in meters, as 32-bit floats. When the chart gives no minimum, `drval1` is -1. A DEPARE with no depth at all has neither. When the chart gives no maximum, as for a dredged area, `drval2` is `drval1` + 0.01. A renderer rounds a contour of the mariner to a 32-bit float before it compares the two. |
 | `oscl` | int | The overscale denominator. It is present when the chart can show finer than its compilation scale. |
 
 ### area_patterns
@@ -87,6 +111,24 @@ Stroked lines, such as depth contours and the coastline. This layer also has the
 | `ls_style` | string | The name of the complex line style of a symbolized line. |
 | `ls_arc0` | number | The start bearing of the arc of a sector light leg. |
 
+### safety_contour
+
+The edges of depth areas that are the safety contour for some value of the mariner (S-101 rule DEPARE03). A renderer must test each line against the safety contour S of the mariner, and draw only the lines that match:
+
+- `valdco` is S, or
+- `safety_lo` is less than S, and `safety_hi` is S or more.
+
+An edge that two areas share is in the layer one time.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `color_token` | string | The name of the stroke color, `DEPSC`. |
+| `width_px` | number | The width of the stroke in pixels. |
+| `dash` | string | `dashed` when the position of the edge is approximate, and `solid` for each other edge. |
+| `safety_lo` | number | The `DRVAL1` of the shallow side in meters. It is absent when land is on that side: each depth is more than land. |
+| `safety_hi` | number | The `DRVAL1` of the deep side in meters. |
+| `valdco` | number | The value of the depth contour on the edge. It is present only when a contour is on the edge. |
+
 ### point_symbols
 
 One symbol at a point, such as a buoy or a beacon.
@@ -97,7 +139,7 @@ One symbol at a point, such as a buoy or a beacon.
 | `rotation_deg` | number | The rotation in degrees. |
 | `rot_north` | int | `1` keeps the symbol north-up, for line-placed and point symbols. |
 | `scale` | number | The scale factor. |
-| `danger_depth`, `sym_deep` | number, string | The depth of an isolated danger, and the symbol for deep water. The style uses them to select DANGER01 or DANGER02. |
+| `danger_depth`, `sym_deep` | number, string | The sounding of a danger, and the symbol for a sounding below the safety depth. The style uses them to select DANGER01 or DANGER02. |
 
 ### soundings
 
@@ -117,6 +159,7 @@ Text labels. The name usually comes from `OBJNAM` through the attribute `feature
 | --- | --- | --- |
 | `text` | string | The text of the label. |
 | `text_LANG` | string | The same label in one language of the chart, with the ISO 639-2 code as LANG. An S-57 national name (`NOBJNM`) has the key `text_und`, because S-57 records no language for it. A client selects the field from the language of the mariner, with no new bake. |
+| `text_official` | string | The label as the S-101 rule writes it: `by Six` for the name `Six` of a buoy, `bn` for a beacon, and `S` for `sand`. It is present only when it is not equal to `text`. `text_official_LANG` is the same for `text_LANG`. |
 | `font_size_px` | number | The font size in pixels. |
 | `color_token` | string | The name of the text color. |
 | `halo_color_token` | string | The name of the halo color. Empty is no halo. |

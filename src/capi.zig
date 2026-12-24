@@ -240,6 +240,41 @@ export fn tile57_enc_charts(path: ?[*:0]const u8, out: ?*?[*]u8, out_len: ?*usiz
     return exportOut(err, o, n, bytes);
 }
 
+/// What is in each chart at `path`, as JSON: the update that the chart is at, and
+/// each update that is not used, with the reason. See tile57.h.
+export fn tile57_enc_report(path: ?[*:0]const u8, out: ?*?[*]u8, out_len: ?*usize, err: ?*CError) callconv(.c) c_int {
+    const o, const n = bytesOut(out, out_len) catch return failWith(err, .badarg, bad_out);
+    const p = spanOpt(path) orelse return failWith(err, .badarg, "path must not be null");
+    const c = Chart.openPath(p, null, false) catch |e| return failCtx(err, e, p);
+    defer c.deinit();
+    return reportOut(c, o, n, err);
+}
+
+/// tile57_enc_report over the bytes of one base chart. See tile57.h.
+export fn tile57_enc_report_bytes(base: ?[*]const u8, len: usize, out: ?*?[*]u8, out_len: ?*usize, err: ?*CError) callconv(.c) c_int {
+    const o, const n = bytesOut(out, out_len) catch return failWith(err, .badarg, bad_out);
+    const b = base orelse return failWith(err, .badarg, "base must not be null");
+    if (len == 0) return failWith(err, .badarg, "len must not be zero");
+    const c = Chart.openCharts(&.{.{ .base = b[0..len] }}, null, false) catch |e| return fail(err, e);
+    defer c.deinit();
+    return reportOut(c, o, n, err);
+}
+
+/// What is in an open chart: the report that its bake wrote. See tile57.h.
+export fn tile57_chart_report(handle: ?*Chart, out: ?*?[*]u8, out_len: ?*usize, err: ?*CError) callconv(.c) c_int {
+    const o, const n = bytesOut(out, out_len) catch return failWith(err, .badarg, bad_out);
+    const c = handle orelse return failWith(err, .badarg, "chart must not be null");
+    return reportOut(c, o, n, err);
+}
+
+fn reportOut(c: *Chart, o: *?[*]u8, n: *usize, err: ?*CError) c_int {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const r = c.report(arena.allocator()) catch |e| return fail(err, e);
+    const bytes = r.json(gpa, true) catch |e| return fail(err, e);
+    return exportOut(err, o, n, bytes);
+}
+
 /// The features of the S-57 data at `path` (one cell or a whole ENC_ROOT) for the
 /// comma-separated object-class acronyms `classes`, as a GeoJSON FeatureCollection
 /// (lon/lat geometry; properties = {"class", ...full S-57 attribute map}). Parsed
@@ -429,6 +464,25 @@ export fn tile57_bake_zip(
     return OK;
 }
 
+/// The bake options (tile57_bake_options in tile57.h). POD; each flag is 0 or 1.
+pub const CBakeOptions = extern struct {
+    aux: bool,
+    feature_links: bool,
+};
+
+fn bakeOptions(o: ?*const CBakeOptions) chart.BakeOptions {
+    const v = o orelse return .{};
+    return .{ .aux = v.aux, .feature_links = v.feature_links };
+}
+
+/// Fill `out` with the default bake options. See tile57.h.
+export fn tile57_bake_options_defaults(out: ?*CBakeOptions, err: ?*CError) callconv(.c) c_int {
+    const o = out orelse return failWith(err, .badarg, "out must not be null");
+    const d = chart.BakeOptions{};
+    o.* = .{ .aux = d.aux, .feature_links = d.feature_links };
+    return OK;
+}
+
 /// Bake the cells at `in_paths` to the archives at `out_paths`, in parallel.
 /// The CALLER owns the list, so `label` names each finished chart by its index
 /// into it and no string crosses the ABI. See tile57.h.
@@ -443,6 +497,37 @@ export fn tile57_bake_files(
     out_baked: ?*u32,
     err: ?*CError,
 ) callconv(.c) c_int {
+    return bakeFiles(in_paths, out_paths, n, workers, null, progress, label, progress_ctx, out_baked, err);
+}
+
+/// tile57_bake_files with the bake options (NULL = the defaults). See tile57.h.
+export fn tile57_bake_files_with(
+    in_paths: ?[*]const [*:0]const u8,
+    out_paths: ?[*]const [*:0]const u8,
+    n: usize,
+    workers: u32,
+    opts: ?*const CBakeOptions,
+    progress: chart.BakeProgress,
+    label: chart.BakeLabel,
+    progress_ctx: ?*anyopaque,
+    out_baked: ?*u32,
+    err: ?*CError,
+) callconv(.c) c_int {
+    return bakeFiles(in_paths, out_paths, n, workers, opts, progress, label, progress_ctx, out_baked, err);
+}
+
+fn bakeFiles(
+    in_paths: ?[*]const [*:0]const u8,
+    out_paths: ?[*]const [*:0]const u8,
+    n: usize,
+    workers: u32,
+    opts: ?*const CBakeOptions,
+    progress: chart.BakeProgress,
+    label: chart.BakeLabel,
+    progress_ctx: ?*anyopaque,
+    out_baked: ?*u32,
+    err: ?*CError,
+) c_int {
     if (out_baked) |p| p.* = 0;
     if (n == 0) return OK;
     if (n > MAX_ITEMS) return failWith(err, .badarg, bad_count);
@@ -457,7 +542,7 @@ export fn tile57_bake_files(
         in_list[i] = std.mem.span(ins[i]);
         out_list[i] = std.mem.span(outs[i]);
     }
-    const baked = chart.bakeChartsToFiles(sharedIo(), in_list, out_list, null, workers, progress, progress_ctx, label, true);
+    const baked = chart.bakeChartsToFiles(sharedIo(), in_list, out_list, null, workers, progress, progress_ctx, label, bakeOptions(opts));
     if (out_baked) |p| p.* = @intCast(baked);
     return OK;
 }
@@ -564,6 +649,39 @@ export fn tile57_bake_zip_charts(
     out_baked: ?*u32,
     err: ?*CError,
 ) callconv(.c) c_int {
+    return bakeZipCharts(zip_path, names, out_paths, n, workers, null, progress, label, progress_ctx, out_baked, err);
+}
+
+/// tile57_bake_zip_charts with the bake options (NULL = the defaults). See tile57.h.
+export fn tile57_bake_zip_charts_with(
+    zip_path: ?[*:0]const u8,
+    names: ?[*]const [*:0]const u8,
+    out_paths: ?[*]const [*:0]const u8,
+    n: usize,
+    workers: u32,
+    opts: ?*const CBakeOptions,
+    progress: chart.BakeProgress,
+    label: chart.BakeLabel,
+    progress_ctx: ?*anyopaque,
+    out_baked: ?*u32,
+    err: ?*CError,
+) callconv(.c) c_int {
+    return bakeZipCharts(zip_path, names, out_paths, n, workers, opts, progress, label, progress_ctx, out_baked, err);
+}
+
+fn bakeZipCharts(
+    zip_path: ?[*:0]const u8,
+    names: ?[*]const [*:0]const u8,
+    out_paths: ?[*]const [*:0]const u8,
+    n: usize,
+    workers: u32,
+    opts: ?*const CBakeOptions,
+    progress: chart.BakeProgress,
+    label: chart.BakeLabel,
+    progress_ctx: ?*anyopaque,
+    out_baked: ?*u32,
+    err: ?*CError,
+) c_int {
     if (out_baked) |p| p.* = 0;
     if (n == 0) return OK;
     if (n > MAX_ITEMS) return failWith(err, .badarg, bad_count);
@@ -583,7 +701,7 @@ export fn tile57_bake_zip_charts(
     const io = sharedIo();
     var arc = api.zip.Archive.open(gpa, io, zp) catch |e| return failCtx(err, e, zp);
     defer arc.deinit();
-    const baked = api.bake.zipCharts(io, &arc, in_list, out_list, null, workers, progress, progress_ctx, label, true);
+    const baked = api.bake.zipCharts(io, &arc, in_list, out_list, null, workers, progress, progress_ctx, label, bakeOptions(opts));
     if (out_baked) |p| p.* = @intCast(baked);
     return OK;
 }
@@ -1494,7 +1612,7 @@ export fn tile57_compose_open(
         // as nonsense, because its tiles are PNGs and this path decodes MLT.
         error.MixedChartKinds => failWith(err, .unsupported, mixed_kinds),
         else => fail(err, e),
-    }) orelse return failWith(err, .unsupported, "no chart carries per-cell coverage");
+    }) orelse return failWith(err, .unsupported, "no chart carries per-cell coverage, or its producer withdrew each one");
     // What the open kept, subtracted from what it was handed. Counting the
     // charts with no decoded coverage missed the ones openBorrowed drops later
     // for an empty coverage ring, so charts + skipped came to less than n.
@@ -1555,7 +1673,7 @@ export fn tile57_compose_tree(
     // openFiles mmaps + opens each path and the compositor OWNS them (deinit closes
     // them), so tile57_compose_close alone releases the whole set.
     const src = (compose.ComposeSource.openFiles(io, gpa, paths.items, owned) catch |e| return failCtx(err, e, d)) orelse
-        return failWith(err, .unsupported, "no archive carries per-cell coverage");
+        return failWith(err, .unsupported, "no archive carries per-cell coverage, or its producer withdrew each one");
     sidecar.refresh(io, src);
     o.* = src;
     if (out_chart_count) |p| p.* = @intCast(src.readers.len);
@@ -1951,8 +2069,16 @@ export fn tile57_symbology_png(
             p.ground = g[0..len];
         }
     }
-    chart.symbology.check(p) catch return failWith(err, .badarg, "a symbology parameter is out of range");
-    const bytes = (chart.symbology.png(gpa, .{ .kind = k, .id = std.mem.span(idp) }, p) catch |e| return fail(err, e)) orelse return OK;
+    const item = chart.symbology.Item{ .kind = k, .id = std.mem.span(idp) };
+    const bytes = (chart.symbology.png(gpa, item, p) catch |e| switch (e) {
+        // The text names the field and its limit, or the pattern, its cell
+        // in px, and the cap.
+        error.InvalidParams, error.PatternTooLarge => {
+            var buf: [ERROR_MSG_MAX]u8 = undefined;
+            return failWith(err, .badarg, chart.symbology.fault(&buf, item, p) orelse errors.describe(e));
+        },
+        else => return fail(err, e),
+    }) orelse return OK;
     return exportOut(err, o, n, bytes);
 }
 
@@ -2041,6 +2167,28 @@ export fn tile57_bake_sprite_mln(catalog_dir: ?[*:0]const u8, pixel_ratio: f64, 
     const ratio = if (pixel_ratio > 0) pixel_ratio else 1;
     const spr = bundle.spriteMlnBytes(io, a, cd, svgCssFor(scheme), &[_][]const u8{}, ratio) catch |e| return fail(err, e);
     fillAssets(o, "", "", spr.json, spr.png, "", "") catch |e| {
+        tile57_assets_free(o);
+        return fail(err, e);
+    };
+    return OK;
+}
+
+/// The pattern sheet of the MapLibre sprite: one seamless tile for each area
+/// fill, named by its bare S-101 ID, in the pattern_* fields. A style names it
+/// as the sheet "pat" of its sprite array. Same shape as tile57_bake_sprite_mln.
+/// Free with tile57_assets_free. See tile57.h.
+export fn tile57_bake_sprite_patterns(catalog_dir: ?[*:0]const u8, pixel_ratio: f64, scheme: c_int, out: ?*CAssets, err: ?*CError) callconv(.c) c_int {
+    const o = out orelse return failWith(err, .badarg, "out must not be null");
+    o.* = .{};
+    const io = sharedIo();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cd = spanOpt(catalog_dir) orelse "";
+    if (pixel_ratio > MAX_PIXEL_RATIO) return failWith(err, .badarg, bad_ratio);
+    const ratio = if (pixel_ratio > 0) pixel_ratio else 1;
+    const pat = bundle.spritePatternsBytes(io, a, cd, svgCssFor(scheme), ratio) catch |e| return fail(err, e);
+    fillAssets(o, "", "", "", "", pat.json, pat.png) catch |e| {
         tile57_assets_free(o);
         return fail(err, e);
     };
@@ -2311,6 +2459,12 @@ const CMariner = extern struct {
     // this switches without a re-bake. Appended for ABI-append-safety; a zeroed
     // struct keeps the portrayed name.
     preferred_language: [4]u8,
+    // Labels in the form of the S-101 rules. Appended for ABI-append-safety; a
+    // zeroed struct keeps the readable labels.
+    official_text: bool,
+    // The shallow water pattern DIAMOND1 (S-52 PresLib 10.5.7). Appended for
+    // ABI-append-safety; a zeroed struct is off.
+    shallow_pattern: bool,
 };
 
 /// The tri-state `soundings` field as the engine's optional bool.
@@ -2391,6 +2545,8 @@ fn marinerFromC(cm: *const CMariner) mariner.Settings {
         .device_scale = if (cm.device_scale > 0) cm.device_scale else 1.0,
         .chart_over_image = cm.chart_over_image,
         .preferred_language = std.mem.sliceTo(&cm.preferred_language, 0),
+        .official_text = cm.official_text,
+        .shallow_pattern = cm.shallow_pattern,
         .viewing_groups_off = if (cm.viewing_groups_off != null and cm.viewing_groups_off_len > 0)
             cm.viewing_groups_off[0..cm.viewing_groups_off_len]
         else
@@ -2578,6 +2734,8 @@ export fn tile57_mariner_defaults(cm: ?*CMariner) callconv(.c) void {
         .device_scale = d.device_scale,
         .chart_over_image = d.chart_over_image,
         .preferred_language = langCode(d.preferred_language),
+        .official_text = d.official_text,
+        .shallow_pattern = d.shallow_pattern,
     };
 }
 

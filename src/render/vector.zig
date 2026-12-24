@@ -32,6 +32,7 @@ const rs = @import("surface.zig");
 const paint = @import("paint.zig");
 const resolve = @import("resolve.zig");
 const cv = @import("canvas.zig");
+const seethrough = @import("seethrough.zig");
 const sym = @import("symbols.zig");
 const sndfrm = @import("sndfrm.zig");
 const dc = @import("declutter.zig");
@@ -39,8 +40,6 @@ const fontmod = @import("font.zig");
 const tile = @import("tiles").tile;
 
 const FALLBACK = cv.Color{ .r = 255, .g = 0, .b = 255 };
-const DASH_ON = 4.0;
-const DASH_OFF = 3.0;
 /// The zoom the display gates evaluate at — high enough that SCAMIN never gates
 /// (log2(DENOM_Z0/scamin) < 28 for any scamin >= 1), so every feature is emitted
 /// and the host culls by the per-feature scamin we pass through.
@@ -143,8 +142,8 @@ pub const CSurface = extern struct {
     /// the atlas cell as a quad of that half-size, centred on the anchor). Null =>
     /// symbols tessellate via draw_symbol instead.
     draw_sprite: ?*const fn (?*anyopaque, *const CFeature, [*]const u8, usize, CWorldPt, f32, CRotAlign, f32, f32) callconv(.c) void = null,
-    /// Area fill pattern: pattern name (ptr,len) to look up in the atlas ("pat:"
-    /// prefix) + the fill rings (world). Tile the pattern cell across the polygon
+    /// Area fill pattern: pattern name (ptr,len) to look up in the pattern sheet
+    /// (tile57_bake_sprite_patterns, bare S-101 IDs) + the fill rings (world). Tile the pattern cell across the polygon
     /// at a constant screen size. Null => patterns fall back to a flat tint.
     draw_pattern: ?*const fn (?*anyopaque, *const CFeature, [*]const u8, usize, *const CWorldRings) callconv(.c) void = null,
     /// Text label as a STRING for the host's SDF glyph atlas: world anchor + the
@@ -212,6 +211,10 @@ pub const Candidate = struct {
     pen: f32, // shaped advance width, device px (the box's length)
     x0: f32, // anchor-local baseline origin (alignment + LocalOffset applied)
     baseline: f32,
+    /// How far the rule puts the text below the anchor, in mm (declutter.Line).
+    dy_mm: f32 = 0,
+    /// The column of the text at its anchor (declutter.column).
+    column: u64 = 0,
     color: cv.Color,
     /// The S-52 text group the pool ranks on.
     group: i64,
@@ -369,6 +372,7 @@ pub const VectorSurface = struct {
         .size_scale = sizeScale,
         .set_contour_ladder = setContourLadder,
         .draw_contour_label = drawContourLabel,
+        .shallow_pattern = shallowPattern,
         .draw_depth_text = drawDepthText,
     };
 
@@ -640,7 +644,7 @@ pub const VectorSurface = struct {
 
     fn beginFeature(ctx: *anyopaque, meta: *const rs.FeatureMeta) rs.Error!void {
         const self = sp(ctx);
-        self.cur = meta.*;
+        self.cur = resolve.liveMeta(meta, self.settings);
         // Everything but SCAMIN: evaluate at GATE_ZOOM so SCAMIN always passes.
         self.cur_visible = resolve.visible(meta, null, GATE_ZOOM, self.settings);
     }
@@ -651,9 +655,10 @@ pub const VectorSurface = struct {
         if (!self.cur_visible) return;
         // Chart over picture: see gpu.zig fillArea.
         if (self.settings.fillSuppressed(self.cur.class)) return;
-        const wr = try self.worldRings(rings);
         // ColorFill "NAME[,transparency]": apply the S-101 fill transparency (alpha).
         const ft = rs.fillToken(token);
+        const wr = try self.worldRings(if (ft.alpha < 255) try seethrough.cut(self.a, rings) else rings);
+        if (wr.ring_count == 0) return;
         // A depth area re-shades LIVE against the mariner's contours (SEABED01) — the
         // baked token carries the bake context's contours, not this mariner's. Keep the
         // baked transparency: the swap is of the colour, not of the fill's opacity.
@@ -664,14 +669,22 @@ pub const VectorSurface = struct {
         try self.push(.area, .{ .fill = .{ .rings = wr, .color = ccolor(col), .even_odd = 0 } });
     }
 
+    fn shallowPattern(ctx: *anyopaque, depth: rs.DepthRange) bool {
+        const self = sp(ctx);
+        const eff = self.effSettings();
+        return !self.labels_only and resolve.shallowPattern(depth, &eff);
+    }
+
     fn fillPattern(ctx: *anyopaque, name: rs.SymbolName, rings: []const []const rs.TilePoint) rs.Error!void {
         const self = sp(ctx);
         if (self.labels_only) return; // no label; skip the pattern fill
         if (!self.cur_visible) return;
-        const wr = try self.worldRings(rings);
+        const tint = self.cb.draw_pattern == null;
+        const wr = try self.worldRings(if (tint) try seethrough.cut(self.a, rings) else rings);
+        if (wr.ring_count == 0) return;
         // Tile the real S-101 pattern cell when the host supports it; else fall
         // back to a flat translucent tint.
-        if (self.cb.draw_pattern != null) {
+        if (!tint) {
             // The name is a slice into the decoded tile, which a cache eviction can
             // free before endScene emits this op — dupe it into the render arena.
             try self.push(.pattern, .{ .pattern = .{ .name = try self.a.dupe(u8, name), .rings = wr } });
@@ -690,10 +703,10 @@ pub const VectorSurface = struct {
             return;
         }
         const w: f32 = @floatCast(width_px * self.refDev());
-        const on: f32, const off: f32 = switch (dash) {
-            .solid => .{ 0, 0 },
-            .dashed => .{ DASH_ON * w, DASH_OFF * w },
-        };
+        const mm = sndfrm.PX_PER_MM * self.refDev();
+        const pat = dash.pattern() orelse [2]f64{ 0, 0 };
+        const on: f32 = @floatCast(pat[0] * mm);
+        const off: f32 = @floatCast(pat[1] * mm);
         const wr = try self.worldRings(lines);
         try self.push(.line, .{ .stroke = .{ .rings = wr, .w = w, .on = on, .off = off, .color = ccolor(self.resolveColor(token)) } });
         // Depth-contour value label, laid out ALONG the contour (see emitContourLabel).
@@ -753,14 +766,10 @@ pub const VectorSurface = struct {
         if (self.labels_only) return; // a symbol is not text and never enters the pool
         const store = self.store orelse return;
         if (!resolve.visible(&self.cur, name, GATE_ZOOM, self.settings)) return;
-        // The style path gates INFORM01 information callouts behind
-        // show_inform_callouts (mariner.zig); the live Surface path bypasses
-        // the style, so mirror that toggle here.
-        if (!self.settings.show_inform_callouts and std.mem.eql(u8, name, "INFORM01")) return;
+        if (!resolve.markVisible(name, self.settings)) return;
         var eff = name;
         if (danger_depth) |dd| {
-            const sc = self.eff_safety orelse self.settings.safety_contour;
-            eff = if (dd > sc) "DANGER02" else "DANGER01";
+            eff = if (dd > self.settings.safety_depth) "DANGER02" else "DANGER01";
         }
         const s = store.get(eff) orelse return;
         // Draw as an atlas sprite when the host supports it; else tessellate.
@@ -893,7 +902,8 @@ pub const VectorSurface = struct {
         // An ordinary label stays upright under a rotated view: no rotation, and
         // screen-referenced so the host does not turn it with the chart. It carries
         // no legibility gate — a point label places at every zoom.
-        try self.holdLabel(text, font_css, halign, valign, @floatCast(style.offset_x), @floatCast(style.offset_y), self.resolveColor(style.color), 0, .viewport, false, 0, style.group, style.weight, style.slant, at);
+        const shown = rs.labelText(text, style, "", self.settings.official_text);
+        try self.holdLabel(shown, font_css, halign, valign, @floatCast(style.offset_x), @floatCast(style.offset_y), self.resolveColor(style.color), 0, .viewport, false, 0, style.group, style.weight, style.slant, at);
     }
 
     /// Shape a label and HOLD it: which labels survive is a property of the WHOLE
@@ -971,6 +981,8 @@ pub const VectorSurface = struct {
             .pen = pen,
             .x0 = x0,
             .baseline = baseline,
+            .dy_mm = oy_mm,
+            .column = dc.column(halign, valign, ox_mm),
             .color = color,
             .group = group,
             .rot_rad = rot_rad,
@@ -1007,7 +1019,7 @@ pub const VectorSurface = struct {
             return;
         }
         const rot_deg = (if (c.upright) self.uprightTangent(c.rot_rad) else c.rot_rad) * 180.0 / std.math.pi;
-        try self.pool.add(self.a, self.labels.items.len, c.group, c.cls, c.text, self.labelBox(c.anchor, c.x0, c.baseline, c.pen, c.px, rot_deg, c.rot_align));
+        try self.pool.addLine(self.a, self.labels.items.len, c.group, c.cls, c.text, self.labelBox(c.anchor, c.x0, c.baseline, c.pen, c.px, rot_deg, c.rot_align), .{ .x = c.anchor.x, .y = c.anchor.y, .dy_mm = c.dy_mm, .column = c.column });
         try self.labels.append(self.a, .{
             .feat = .{ .cls = c.cls.ptr, .scamin = c.scamin, .display_priority = c.display_priority, .display_plane = c.display_plane, .display_category = c.display_category, .paint_key = c.paint_key },
             .anchor = c.anchor,
@@ -1185,6 +1197,49 @@ test "VectorSurface: depth-contour value is emitted along the contour, MAP-align
     try testing.expectEqualStrings("20", t.text); // metres, rounded
     try testing.expectEqual(CRotAlign.map, t.rot_align); // follows the chart
     try testing.expect(@abs(t.rot_deg - 90) < 0.5); // vertical tangent, upright at north-up
+}
+
+test "VectorSurface: the see-through fills of two tiles meet at the border and do not overlap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, "");
+    const settings = resolve.Settings{};
+    const Ends = struct {
+        x: std.ArrayList([2]f64) = .empty,
+        fn onFill(ctx: ?*anyopaque, _: *const CFeature, rings: *const CWorldRings, _: CColor, _: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var ends = [2]f64{ 2, -2 };
+            for (rings.pts[0..rings.n]) |p| ends = .{ @min(ends[0], p.x), @max(ends[1], p.x) };
+            self.x.append(testing.allocator, ends) catch {};
+        }
+    };
+    const lo = -tile.BUFFER;
+    const hi = tile.EXTENT + tile.BUFFER;
+    const ring = [_]rs.TilePoint{ .{ .x = lo, .y = lo }, .{ .x = hi, .y = lo }, .{ .x = hi, .y = hi }, .{ .x = lo, .y = hi } };
+    for ([_][]const u8{ "TRFCF,0.75", "DEPVS" }, 0..) |token, opaque_fill| {
+        var ends = Ends{};
+        defer ends.x.deinit(testing.allocator);
+        var rec = RecordCb{ .a = a };
+        var cb = rec.surface();
+        cb.ctx = &ends;
+        cb.fill_area = Ends.onFill;
+        var vs = VectorSurface.init(a, &colors, .day, &settings, &cb);
+        vs.view_zoom = 12;
+        const surf = vs.asSurface();
+        for (0..2) |i| {
+            vs.setTile(12, @intCast(1237 + i), 1533);
+            try surf.beginFeature(&.{ .class = "TSEZNE" });
+            try surf.fillArea(token, &.{&ring}, null);
+            try surf.endFeature();
+        }
+        _ = try surf.endScene(a);
+        try testing.expectEqual(@as(usize, 2), ends.x.items.len);
+        // An opaque fill overlaps. A see-through fill ends where the next starts.
+        if (opaque_fill == 1) {
+            try testing.expect(ends.x.items[0][1] > ends.x.items[1][0]);
+        } else try testing.expectEqual(ends.x.items[0][1], ends.x.items[1][0]);
+    }
 }
 
 test "VectorSurface: depth in feet floors (a depth errs shallow)" {

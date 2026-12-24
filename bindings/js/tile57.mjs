@@ -112,8 +112,10 @@ export class Tile57 {
       dateDependent: !!m[p + 65],
       highlightDateDependent: !!m[p + 66],
       dateView,
+      officialText: !!m[p + 141],
       showOverscale: !!m[p + 97],
       soundings: ["auto", "on", "off"][m[p + 120]] ?? "auto",
+      shallowPattern: !!m[p + 142],
     };
   }
 
@@ -167,6 +169,8 @@ export class Tile57 {
       for (let i = 0; i < v.length; i++) m[p + 67 + i] = v.charCodeAt(i);
     }
     if (has("showOverscale")) m[p + 97] = s.showOverscale ? 1 : 0;
+    if (has("officialText")) m[p + 141] = s.officialText ? 1 : 0;
+    if (has("shallowPattern")) m[p + 142] = s.shallowPattern ? 1 : 0;
     if (has("soundings")) m[p + 120] = { auto: 0, on: 1, off: 2 }[s.soundings] ?? 0;
     return p;
   }
@@ -224,6 +228,22 @@ export class Tile57 {
     this.wasmFree(p);
     return this.view().getUint32(this.outPtr, true);
   }
+  /** What is in an open chart: {complete, charts: [{name, source}], lost}. The
+   * source object has the update that the chart is at, and `unused`, each update
+   * that is not in it with the reason (tile57_chart_report). */
+  chartReport(chart) {
+    this.check("chart_report", this.e.tile57_chart_report(chart, this.outPtr, this.outLen, this.errPtr));
+    return JSON.parse(new TextDecoder().decode(this.takeOut()));
+  }
+  /** The same for the source charts at a path in the WASI file tree
+   * (tile57_enc_report). */
+  encReport(path) {
+    const p = this.allocCString(path);
+    this.check("enc_report", this.e.tile57_enc_report(p, this.outPtr, this.outLen, this.errPtr));
+    this.wasmFree(p);
+    return JSON.parse(new TextDecoder().decode(this.takeOut()));
+  }
+
   chartClose(chart) { this.e.tile57_chart_close(chart); }
 
   /** Decode tile57_info for a chart. */
@@ -367,6 +387,18 @@ export class Tile57 {
     const ap = this.walloc(48);
     this.check("bake_sprite_mln", this.e.tile57_bake_sprite_mln(0, pixelRatio, scheme, ap, this.errPtr));
     const out = { json: this.assetField(ap, 16), png: this.assetField(ap, 24) };
+    this.e.tile57_assets_free(ap);
+    this.wasmFree(ap);
+    return out;
+  }
+
+  /** The pattern sheet of the MapLibre sprite {json, png} for a scheme: the
+   * area fills by bare S-101 ID, for the sheet "pat" of the style's sprite
+   * array. */
+  bakeSpritePatterns(pixelRatio, scheme = 0) {
+    const ap = this.walloc(48);
+    this.check("bake_sprite_patterns", this.e.tile57_bake_sprite_patterns(0, pixelRatio, scheme, ap, this.errPtr));
+    const out = { json: this.assetField(ap, 32), png: this.assetField(ap, 40) };
     this.e.tile57_assets_free(ap);
     this.wasmFree(ap);
     return out;

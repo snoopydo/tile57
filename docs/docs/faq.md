@@ -12,7 +12,7 @@ S-57 ENC charts with their updates, native S-101 charts, BSB/KAP raster sheets, 
 
 ## Must I bake a chart before I render it?
 
-No, but a bake makes the renders faster and smaller. `tile57 png` and `tile57 pdf` accept a `.000` file. On the sample chart, a 1600×1200 PNG from the `.000` file needs 1.1 s and 234 MB. The same PNG from the archive needs 0.8 s and 62 MB ([Memory and speed](concepts/performance.md)). A compositor, a MapLibre map, and `tile57 ascii` need the archives.
+No, but a bake makes the renders faster and smaller. `tile57 png` and `tile57 pdf` accept a `.000` file. On the sample chart, a 1600×1200 PNG from the `.000` file needs 1.7 s and 730 MB. The same PNG from the archive needs 0.8 s and 62 MB ([Memory and speed](concepts/performance.md)). A compositor, a MapLibre map, and `tile57 ascii` need the archives.
 
 ## Why does a second `tile57 bake` take the same time as the first?
 
@@ -20,11 +20,7 @@ No, but a bake makes the renders faster and smaller. `tile57 png` and `tile57 pd
 
 ## Must I bake again to change the palette or the safety contour?
 
-No. The tiles keep the S-52 color tokens and the depths of the depth areas and the soundings as fields. The style and the renderers apply the palette, the water colors of the contours, and the unit of depth at draw time ([Portrayal and display settings](concepts/portrayal.md)). Bake again for a new edition or a new update of a chart, or for a new version of tile57.
-
-## The soundings are on, but a MapLibre map does not show them at the category Standard. Why?
-
-This is issue [#80](https://github.com/beetlebugorg/tile57/issues/80), open in this version. With `soundings` set to 1 (always on) and the display category Standard, the PNG, PDF, canvas, and GPU outputs draw the soundings. The generated MapLibre style does not: its category filter has no exception for the class SOUNDG. To show the soundings in a MapLibre map, turn on the display category Other.
+No. The tiles keep the S-52 color tokens and the depths of the depth areas, the soundings, and the dangers as fields. The style and the renderers apply the palette, the water colors of the contours, the isolated dangers, and the unit of depth at draw time ([Portrayal and display settings](concepts/portrayal.md)). Bake again for a new edition or a new update of a chart, or for a new version of tile57.
 
 ## Does tile57 show the national names of features (NOBJNM)?
 

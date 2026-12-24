@@ -4,6 +4,8 @@
 //! modules (and the dispatcher in main.zig).
 
 const std = @import("std");
+const source = @import("engine").s101.source; // the open of a source chart
+const errors = @import("errors");
 const bundle = @import("bundle"); // chart-bundle pipeline (asset emitters etc.) — the lib owns it
 
 pub const VERSION = "tile57 " ++ @import("buildinfo").version;
@@ -45,8 +47,7 @@ pub const Flags = struct {
     pub fn val(f: *Flags, flag: []const u8) ?[]const u8 {
         f.i += 1;
         if (f.i >= f.args.len) {
-            std.debug.print("error: missing value for {s}\n\n", .{flag});
-            printUsage();
+            usageErrFmt("missing value for {s}", .{flag});
             return null;
         }
         return f.args[f.i];
@@ -54,8 +55,7 @@ pub const Flags = struct {
     pub fn int(f: *Flags, comptime T: type, flag: []const u8) ?T {
         const v = f.val(flag) orelse return null;
         return std.fmt.parseInt(T, v, 10) catch {
-            std.debug.print("error: {s} must be an integer\n\n", .{flag});
-            printUsage();
+            usageErrFmt("{s} must be an integer", .{flag});
             return null;
         };
     }
@@ -81,6 +81,8 @@ pub fn marinerFlag(f: *Flags, arg: []const u8, m: anytype, palette: *?[]const u8
         m.deep_contour = metres(f, arg) orelse return null;
     } else if (eql(u8, arg, "--two-shades")) {
         m.four_shade_water = false;
+    } else if (eql(u8, arg, "--shallow-pattern")) {
+        m.shallow_pattern = true;
     } else if (eql(u8, arg, "--feet")) {
         m.depth_unit = .feet;
     } else if (eql(u8, arg, "--language")) {
@@ -91,6 +93,8 @@ pub fn marinerFlag(f: *Flags, arg: []const u8, m: anytype, palette: *?[]const u8
         m.show_light_descriptions = false;
     } else if (eql(u8, arg, "--no-other-text")) {
         m.text_other = false;
+    } else if (eql(u8, arg, "--official-text")) {
+        m.official_text = true;
     } else if (eql(u8, arg, "--no-other")) {
         m.display_other = false;
     } else if (eql(u8, arg, "--soundings")) {
@@ -101,6 +105,10 @@ pub fn marinerFlag(f: *Flags, arg: []const u8, m: anytype, palette: *?[]const u8
         m.boundary_style = .plain;
     } else if (eql(u8, arg, "--simplified")) {
         m.simplified_points = true;
+    } else if (eql(u8, arg, "--shallow-dangers")) {
+        m.show_isolated_dangers_shallow = true;
+    } else if (eql(u8, arg, "--no-shallow-dangers")) {
+        m.show_isolated_dangers_shallow = false;
     } else if (eql(u8, arg, "--full-sectors")) {
         m.show_full_sector_lines = true;
     } else return false;
@@ -110,8 +118,7 @@ pub fn marinerFlag(f: *Flags, arg: []const u8, m: anytype, palette: *?[]const u8
 fn metres(f: *Flags, flag: []const u8) ?f64 {
     const v = f.val(flag) orelse return null;
     return std.fmt.parseFloat(f64, v) catch {
-        std.debug.print("error: {s} needs metres\n\n", .{flag});
-        printUsage();
+        usageErrFmt("{s} needs metres", .{flag});
         return null;
     };
 }
@@ -195,17 +202,47 @@ pub fn cellPx(ts: ?[4]u32) [2]u32 {
     return .{ 10, 20 };
 }
 
-pub fn usageErr(msg: []const u8) void {
-    std.debug.print("error: {s}\n\n", .{msg});
-    printUsage();
+/// Prints a failure on stderr and ends the program with exit code 1. For an
+/// input that does not read: a command with no output and exit code 0 reads as
+/// a chart with nothing in it.
+pub fn fail(path: []const u8, e: anyerror) noreturn {
+    std.debug.print("error: {s}: {s}\n", .{ path, errors.describe(e) });
+    std.process.exit(1);
 }
+
+/// Opens a source chart with the updates beside it, in either format. All of it
+/// is in `a`, an arena. With `say`, stderr gets each update that is not used.
+pub fn openChart(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, say: bool) !source.Opened {
+    const files = try source.read(io, a, dir, path, null);
+    const o = try source.open(a, files);
+    if (say) {
+        var w: std.Io.Writer.Allocating = .init(a);
+        try o.report.print(&w.writer, files.name);
+        std.debug.print("{s}", .{w.written()});
+    }
+    return o;
+}
+
+/// Prints one line for a wrong command line, and the way to the help,
+/// and ends the program with the status 2. A script that calls tile57
+/// must see that the command did not run.
+pub fn usageErr(msg: []const u8) void {
+    usageErrFmt("{s}", .{msg});
+}
+
+pub fn usageErrFmt(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print("error: " ++ fmt ++ "\n" ++ help_hint, args);
+    std.process.exit(2);
+}
+
+pub const help_hint = "Run \"tile57 help\" for the commands and their flags.\n";
 
 pub fn printUsage() void {
     std.debug.print(
         \\{s} — offline S-57 -> PMTiles baker / inspector
         \\
         \\usage:
-        \\  tile57 bake <cell.000 | ENC_ROOT | chart.KAP | BSB_ROOT | archive.zip> -o <out-dir> [--rules DIR] [-j N] [--no-aux]
+        \\  tile57 bake <cell.000 | ENC_ROOT | chart.KAP | BSB_ROOT | archive.zip> -o <out-dir> [--rules DIR] [-j N] [--no-aux] [--feature-links]
         \\      Produce a live-composite structure: bake each chart (a single .000 +
         \\      its auto-discovered updates, OR every <CELL>.000 in an ENC_ROOT, at
         \\      native band scale) to its own directory, <out>/<STEM>/<STEM>.pmtiles,
@@ -223,13 +260,17 @@ pub fn printUsage() void {
         \\                          bound: each worker holds a whole cell's working set.
         \\      --no-aux            bake the charts alone, without the text and
         \\                          pictures they reference.
+        \\      --feature-links     write each feature's LNAM and LNAM_REFS (the
+        \\                          S-57 feature-to-feature links) into the tiles.
         \\
         \\  tile57 style [CATALOG] -o <style.json> [--scheme S] [--sprite URL] [--glyphs URL] [mariner flags]
         \\      Write one MapLibre style.json for the tiles of a bake. The mariner
         \\      flags are those of render: --palette, --safety M, --safety-depth M,
-        \\      --shallow M, --deep M, --two-shades, --feet, --language CODE,
+        \\      --shallow M, --deep M, --two-shades, --shallow-pattern, --feet,
+        \\      --language CODE,
         \\      --no-names, --no-light-text, --no-other-text, --no-other,
-        \\      --soundings, --no-soundings, --plain, --simplified, --full-sectors.
+        \\      --soundings, --no-soundings, --plain, --simplified,
+        \\      --no-shallow-dangers, --full-sectors, --official-text.
         \\      With none, the style is the template.
         \\
         \\  tile57 sheet -o <file.pdf> [--palette day|dusk|night] [--catalog DIR]

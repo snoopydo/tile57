@@ -36,7 +36,34 @@ pub const ColorToken = []const u8;
 pub const SymbolName = []const u8;
 
 /// Line dash pattern.
-pub const Dash = enum { solid, dashed };
+pub const Dash = enum {
+    solid,
+    /// 3.6 mm of each 5.4 mm.
+    dashed,
+    /// 0.6 mm of each 1.8 mm, such as the limit of a danger.
+    dotted,
+    /// 6 mm of each 8 mm, the limit of an information area.
+    long_dashed,
+
+    /// The marks and the gaps of the line in mm: { on, off }. Null for a solid
+    /// line. The S-101 rules (SimpleLineStyle) give the same lengths for each
+    /// line width, so a surface does not scale them with the width.
+    pub fn pattern(self: Dash) ?[2]f64 {
+        return switch (self) {
+            .solid => null,
+            .dashed => .{ 3.6, 1.8 },
+            .dotted => .{ 0.6, 1.2 },
+            .long_dashed => .{ 6, 2 },
+        };
+    }
+
+    /// The dash of a simple line style name (instructions.simpleStyle), which is
+    /// also the `dash` field of the tiles. Another name is dashed: a line with an unknown style
+    /// does not look like a solid limit.
+    pub fn named(name: []const u8) Dash {
+        return std.meta.stringToEnum(Dash, name) orelse .dashed;
+    }
+};
 
 /// How a symbol was placed by the engine.
 /// `.point`: at a feature anchor (node / centroid); rotation is the rule's.
@@ -74,6 +101,7 @@ pub fn fillToken(token: ColorToken) struct { name: []const u8, alpha: u8 } {
 pub const NationalText = struct {
     lang: []const u8,
     text: []const u8,
+    official: []const u8 = "", // see TextStyle.official
 };
 
 pub const TextStyle = struct {
@@ -91,7 +119,32 @@ pub const TextStyle = struct {
     /// as `text_<lang>`, and replay reads them back, so both paths hand a
     /// surface the same set. A surface picks by the mariner's language.
     national: []const NationalText = &.{},
+    /// The text of the S-101 rule ("by Six", "S"), when the label shows a
+    /// readable form of it ("Six", "sand"). "" when the two are the same. A tile
+    /// bakes it as `text_official`.
+    official: []const u8 = "",
 };
+
+/// The text that a label shows: in the language `pref` of the mariner ("" is the
+/// portrayed one), and with `official` in the form of the S-101 rule.
+pub fn labelText(text: []const u8, style: *const TextStyle, pref: []const u8, official: bool) []const u8 {
+    const readable, const rule = if (nationalOf(style.national, pref)) |n| .{ n.text, n.official } else .{ text, style.official };
+    return if (official and rule.len > 0) rule else readable;
+}
+
+test "labelText gives the form and the language that the mariner asks for" {
+    const eq = std.testing.expectEqualStrings;
+    const style = TextStyle{ .color = "CHBLK", .font_size = 10, .official = "by Six", .national = &.{
+        .{ .lang = "fra", .text = "Six F", .official = "by Six F" }, .{ .lang = "und", .text = "Sechs" },
+    } };
+    try eq("Six", labelText("Six", &style, "", false));
+    try eq("by Six", labelText("Six", &style, "", true));
+    try eq("Six F", labelText("Six", &style, "fra", false));
+    try eq("by Six F", labelText("Six", &style, "fra", true));
+    // A form that is the same in the two has no official text.
+    try eq("Sechs", labelText("Six", &style, "deu", true));
+    try eq("F W 5M", labelText("F W 5M", &.{ .color = "CHBLK", .font_size = 10 }, "", true));
+}
 
 /// Per-feature S-52 metadata, bracketed around each feature's draw calls via
 /// beginFeature / endFeature. All pick data is pre-computed by the engine so
@@ -103,15 +156,126 @@ pub const BAND_UNKNOWN: u8 = 255;
 /// `und` entry answers any preference, because an S-57 cell states no language
 /// for its national name and a mariner asking for one wants it.
 pub fn nationalFor(alts: []const NationalText, pref: []const u8) ?[]const u8 {
+    return if (nationalOf(alts, pref)) |n| n.text else null;
+}
+
+fn nationalOf(alts: []const NationalText, pref: []const u8) ?NationalText {
     if (pref.len == 0 or alts.len == 0) return null;
     for (alts) |alt| {
-        if (std.mem.eql(u8, alt.lang, pref)) return alt.text;
+        if (std.mem.eql(u8, alt.lang, pref)) return alt;
     }
     for (alts) |alt| {
-        if (std.mem.eql(u8, alt.lang, "und")) return alt.text;
+        if (std.mem.eql(u8, alt.lang, "und")) return alt;
     }
     return null;
 }
+
+/// The safety contour on one edge of a depth area (S-52 DEPARE), as data that
+/// a surface tests against the live safety contour of the mariner. s57.safety
+/// has the rule.
+pub const SafetyEdge = struct {
+    /// DRVAL1 of the shallow side in metres. Negative infinity for land.
+    lo: f64,
+    /// DRVAL1 of the deep side in metres.
+    hi: f64,
+    /// The value of the depth contour on the edge.
+    valdco: ?f64 = null,
+
+    /// True when the edge is the safety contour for the value `safety`.
+    pub fn shows(self: SafetyEdge, safety: f64) bool {
+        if (self.valdco) |v| if (v == safety) return true;
+        return self.lo < safety and safety <= self.hi;
+    }
+};
+
+/// The result of the danger rules that a mark belongs to (S-101 UDWHAZ05,
+/// OBSTRN07, and WRECKS05), as data that a surface tests against the live
+/// settings of the mariner. A feature has its marks one time for each result.
+/// s57.danger has the rules.
+pub const Danger = struct {
+    kind: Kind = .fixed,
+    /// The depth of the danger in metres.
+    depth: f64 = -std.math.inf(f64),
+    /// The depth of the water around it in metres. Infinity when it is not
+    /// known: the rules then take the water as safe.
+    water: f64 = std.math.inf(f64),
+    /// The side of the safety depth that the marks are for: true for a depth
+    /// below it. Null when the marks are for both sides.
+    deep: ?bool = null,
+
+    /// The numbers are the field `danger` of the tiles.
+    pub const Kind = enum(u8) {
+        /// No setting changes the marks.
+        fixed = 0,
+        /// The danger is deeper than the safety contour, or in unsafe water.
+        normal = 1,
+        /// The danger is not deeper than the safety contour, in safe water.
+        isolated = 2,
+        /// The same in unsafe water, when the mariner shows these dangers.
+        shallow = 3,
+        /// The tile does not have the results: it is older than tile57/4. The
+        /// marks are those of a safety contour of 30 m. They show as an isolated
+        /// danger does when the depth is not below the safety contour.
+        unknown = 255,
+    };
+
+    /// True for the object classes of the danger rules, in S-57 and in S-101.
+    pub fn isClass(class: []const u8) bool {
+        for ([_][]const u8{ "OBSTRN", "WRECKS", "UWTROC", "Obstruction", "Wreck", "UnderwaterAwashRock" }) |c| {
+            if (std.mem.eql(u8, class, c)) return true;
+        }
+        return false;
+    }
+
+    /// The result of the rules for a safety contour in metres. `shallow` is the
+    /// switch of the dangers in unsafe water.
+    pub fn result(self: Danger, safety_contour: f64, shallow: bool) Kind {
+        const contour = metres(safety_contour);
+        if (self.depth > contour) return .normal;
+        if (contour <= self.water) return .isolated;
+        return if (shallow and self.water >= 0) .shallow else .normal;
+    }
+
+    /// True when the marks are the ones for the settings.
+    pub fn shows(self: Danger, contour: f64, safety_depth: f64, shallow: bool) bool {
+        if (self.kind == .fixed or self.kind == .unknown) return true;
+        if (self.result(contour, shallow) != self.kind) return false;
+        const deep = self.deep orelse return true;
+        return (self.depth > metres(safety_depth)) == deep;
+    }
+
+    /// True when the danger can be an isolated danger, and the tile has no data
+    /// to tell. Then no display gate hides it.
+    pub fn mustShow(self: Danger, contour: f64) bool {
+        return self.kind == .unknown and self.depth <= metres(contour);
+    }
+
+    /// A setting of the mariner, to 0.001 mm. A contour that a host calculates,
+    /// such as 1.9 - 0.1, can be 1.7999999999999998. A danger at 1.8 m is not
+    /// deeper than that contour, and it must keep its symbol. The style twin is
+    /// dangerMetres in style/mariner.zig.
+    pub fn metres(setting: f64) f64 {
+        return @round(setting * 1e6) / 1e6;
+    }
+};
+
+/// The depth range of a zone of bathymetric data quality, in metres. The zone
+/// shows only for a safety contour in its range (S-101 QualityOfBathymetricData).
+pub const ZoneRange = struct {
+    lo: f64 = -std.math.inf(f64),
+    hi: f64 = std.math.inf(f64),
+
+    /// The rule rounds the safety contour up to 0.1 m, so that it is never in
+    /// the gap of 0.1 m between two zones.
+    pub fn contour(safety: f64) f64 {
+        return @ceil(safety * 10) / 10;
+    }
+
+    pub fn shows(self: ZoneRange, safety: f64) bool {
+        const c = contour(safety);
+        return self.lo <= c and c <= self.hi;
+    }
+};
 
 pub const FeatureMeta = struct {
     display_priority: i64 = 0,
@@ -121,6 +285,13 @@ pub const FeatureMeta = struct {
     display_plane: i64 = 0,
     display_category: i64 = 1, // 0 base, 1 standard, 2 other
     vg: i64 = 0, // raw viewing group (0 = none)
+    /// The second viewing group of a symbol, such as the topmarks (27050), the
+    /// marks of accuracy (90011), and the marks of dates (90022). 0 = none. The
+    /// symbol shows only when both groups are on.
+    vg2: i64 = 0,
+    /// The depth range of a data-quality zone. Null for each other feature and
+    /// for a zone with no range.
+    zone: ?ZoneRange = null,
     scamin: ?i64 = null, // SCAMIN 1:N denominator (null = no display limit)
     oscl: i64 = 0, // the source cell's X2 overscale gate denominator
     // (cscl/OVERSCALE_FACTOR, 0 = unknown): tagged on area fills +
@@ -132,6 +303,11 @@ pub const FeatureMeta = struct {
     class: []const u8 = "", // S-57 object-class acronym (e.g. "LIGHTS")
     s57_json: []const u8 = "", // cursor-pick blob: acronym->value JSON or ""
     cell_name: []const u8 = "", // source ENC cell name or ""
+    /// The index of the feature in the records of its source cell. A replayed
+    /// tile has no index, and leaves null.
+    feature: ?u32 = null,
+    lnam: []const u8 = "", // the feature's LNAM (feature links on) or ""
+    lnam_refs: []const u8 = "", // its FFPT LNAMs, comma-joined, or ""
     /// Usage band (tiles.band.Band ordinal) of the SOURCE cell, or BAND_UNKNOWN
     /// when the feature carries none — unknown never counts as fill-down.
     band: u8 = BAND_UNKNOWN,
@@ -150,6 +326,15 @@ pub const FeatureMeta = struct {
     // view can outline meta objects; the standard display never shows it (the
     // meta classes are filtered out entirely unless meta-bounds is on).
     masked: bool = false,
+    /// Set on the stripes over a chart that its producer withdrew. No setting of
+    /// the mariner hides them, and a pick does not report them.
+    cancelled: bool = false,
+    /// Set on a safety contour line: it shows only for a matching safety contour.
+    safety: ?SafetyEdge = null,
+    /// Set on the marks of a danger: they show only for the settings of their
+    /// result. Null for each other feature, and for a portrayal that ran with
+    /// the settings of the mariner.
+    danger: ?Danger = null,
 };
 
 /// The render engine Surface vtable.
@@ -243,7 +428,29 @@ pub const Surface = struct {
         /// passes the raw value and whatever followed the depth, and the surface
         /// writes the number, the unit and the trailer.
         draw_depth_text: ?*const fn (*anyopaque, value_m: f64, trailer: []const u8, style: *const TextStyle, at: TilePoint) Error!void = null,
+        /// True when the mariner has the shallow water pattern on, and a depth
+        /// area of this range is not deeper than the safety contour (S-101
+        /// SEABED01). Null on the bake encoder: the pattern follows the live
+        /// safety contour, so a tile does not have it.
+        shallow_pattern: ?*const fn (*anyopaque, depth: DepthRange) bool = null,
     };
+
+    /// Draw the shallow water pattern of a depth area when the surface shows it:
+    /// DIAMOND1 at priority 9 in group 90000 (S-101 SEABED01). The group is a
+    /// selector of the mariner, so the pattern shows in each display category.
+    /// `meta` is that of the area. Call it between two features.
+    pub fn shallowPattern(self: Surface, meta: *const FeatureMeta, depth: ?DepthRange, rings: []const []const TilePoint) Error!void {
+        const shows = self.vtable.shallow_pattern orelse return;
+        if (!shows(self.ptr, depth orelse return)) return;
+        var m = meta.*;
+        m.display_priority = 9;
+        m.display_plane = 0;
+        m.display_category = 0;
+        m.vg = 90000;
+        try self.beginFeature(&m);
+        try self.fillPattern("DIAMOND1", rings);
+        try self.endFeature();
+    }
 
     /// True when the surface formats depth text itself, so the emitter replaces
     /// the catalogue's metres-only string.
@@ -290,10 +497,14 @@ pub const Surface = struct {
     /// scanned per TILE: a tile holding only a drval1=0 depth area (open sound,
     /// contours all in the neighbouring tiles) would snap safety to 0 and paint
     /// every fill DEPMD, one tile-shaped box of wrong shade.
+    ///
+    /// The depths of the areas in a tile are 32-bit floats, so the test is at
+    /// that precision: an area from 1.8 m is a rung for a contour of 1.8 m.
     pub fn effectiveSafety(safety: f64, ladder: []const f64) f64 {
+        const want: f32 = @floatCast(safety);
         var next: ?f64 = null;
         for (ladder) |v| {
-            if (v >= safety and (next == null or v < next.?)) next = v;
+            if (@as(f32, @floatCast(v)) >= want and (next == null or v < next.?)) next = v;
         }
         return next orelse safety;
     }
@@ -343,6 +554,16 @@ pub const Surface = struct {
     }
 };
 
+test "SafetyEdge: the contour value, or a safe side and an unsafe side" {
+    const t = std.testing;
+    const e = SafetyEdge{ .lo = 5.4, .hi = 9.1, .valdco = 12 };
+    for ([_]f64{ 5.5, 9.1, 12 }) |s| try t.expect(e.shows(s));
+    for ([_]f64{ 5, 5.4, 9.2, 11.9 }) |s| try t.expect(!e.shows(s));
+    const shore = SafetyEdge{ .lo = -std.math.inf(f64), .hi = 0 };
+    try t.expect(shore.shows(0));
+    try t.expect(!shore.shows(1));
+}
+
 test "effectiveSafety: next-deeper snap, never shallower, empty ladder" {
     const t = @import("std").testing;
     const ladder = [_]f64{ 2, 5.4, 9.1, 18.2, 30 };
@@ -358,6 +579,9 @@ test "effectiveSafety: next-deeper snap, never shallower, empty ladder" {
     try t.expectEqual(@as(f64, 10), Surface.effectiveSafety(10, &.{0}));
     // no ladder -> the mariner's own value
     try t.expectEqual(@as(f64, 7), Surface.effectiveSafety(7, &.{}));
+    // A rung from a 32-bit depth of a tile: 1.8 there is below 1.8.
+    const rung: f64 = @as(f32, 1.8);
+    try t.expectEqual(rung, Surface.effectiveSafety(1.8, &.{ rung, 3.6 }));
 }
 
 test "a NaN or infinite transparency reads as opaque" {

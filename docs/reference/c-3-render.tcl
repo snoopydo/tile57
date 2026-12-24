@@ -29,9 +29,9 @@ command tile57_chart_open {
     see {tile57_chart_open_bytes tile57_chart_close tile57_compose_open}
     zig {
         function {tile57.Chart.openBytes}
-        errors tile57.Chart.openBytes {InvalidArchive InvalidCell OutOfMemory}
+        errors tile57.Chart.openBytes {AttrTooDeep BadAsciiDigit BadAsciiInt BadFeatureRecord BadLeader BadRecordLength EndOfRecords FieldOutOfBounds InvalidArchive MissingField MissingFieldTerminator ModifyMissingFeature ModifyMissingSpatial NoFeatures NotADDR NotS101 OutOfMemory ShortLeader TooManyAttributes UnknownRUIN UpdateAsBase}
         synopsis {pub fn Chart.openBytes(bytes: []const u8, fmt: Format, rules_dir: ?[]const u8) !*Chart}
-        description {The public Zig module has no open of an archive from a path with mmap. Read the file, and give its bytes to `Chart.openBytes` with the format `.pmtiles`. The call copies the bytes. To serve many archives from files with mmap, use `tile57.compose.ComposeSource.openFiles` ([`tile57_compose_tree`](../tile57_compose_tree/)).}
+        description {`Chart.openFile` opens an archive from a path with mmap ([`tile57_chart_report`](#tile57_chart_report)). To open one from bytes, give them to `Chart.openBytes` with the format `.pmtiles`. The call copies the bytes. To serve many archives from files with mmap, use `tile57.compose.ComposeSource.openFiles` ([`tile57_compose_tree`](../tile57_compose_tree/)).}
         code {
             fn openArchive() !void {
                 const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "out/US5MD1MC/US5MD1MC.pmtiles", gpa, .unlimited);
@@ -57,15 +57,52 @@ command tile57_chart_open_bytes {
     see {tile57_chart_open tile57_bake_chart_bytes}
     zig {
         function {tile57.Chart.openBytes}
-        errors tile57.Chart.openBytes {InvalidArchive InvalidCell OutOfMemory}
+        errors tile57.Chart.openBytes {AttrTooDeep BadAsciiDigit BadAsciiInt BadFeatureRecord BadLeader BadRecordLength EndOfRecords FieldOutOfBounds InvalidArchive MissingField MissingFieldTerminator ModifyMissingFeature ModifyMissingSpatial NoFeatures NotADDR NotS101 OutOfMemory ShortLeader TooManyAttributes UnknownRUIN UpdateAsBase}
         synopsis {pub fn Chart.openBytes(bytes: []const u8, fmt: Format, rules_dir: ?[]const u8) !*Chart}
-        description {FMT is `.pmtiles` for an archive, `.s57` for one S-57 chart, or `.auto`. The call copies the bytes. A chart of `.s57` runs the portrayal at each render.}
+        description {FMT is `.pmtiles` for an archive, `.s57` for one source chart (S-57 or native S-101), or `.auto`. The call copies the bytes. Bytes have no folder, so a source chart is its base alone: `Chart.openFile` opens one with its updates. A source chart runs the portrayal at the open.}
         code {
             fn openFromBake() !void {
                 const archive = (try tile57.bake.chartBytes("US5MD1MC.000", null)) orelse return;
                 defer tile57.freeBytes(archive);
                 var chart = try tile57.Chart.openBytes(archive, .pmtiles, null);
                 defer chart.deinit();
+            }
+        }
+    }
+}
+
+command tile57_chart_report {
+    group c:Render
+    synopsis {tile57_status tile57_chart_report(tile57_chart *chart, uint8_t **out, size_t *out_len, tile57_error *err);}
+    summary {Says which updates of its source are in a baked chart, and which are not and why, as JSON.}
+    description {
+        The bake writes the report in the metadata of the archive. The result is the object of `tile57_enc_report` with one chart. `source` is null and `complete` is false for an archive that does not say: an older bake, a raster chart, or the archive of another program.
+    }
+    returns {The JSON in `*out` and `*out_len`. Free it with `tile57_free`.}
+    status TILE57_ERR_BADARG {An argument is NULL.}
+    code c {
+        tile57_chart *chart = NULL;
+        tile57_error err;
+        uint8_t *json = NULL;
+        size_t len = 0;
+        if (tile57_chart_open("out/US5MD1MC/US5MD1MC.pmtiles", &chart, &err) != TILE57_OK) return 1;
+        if (tile57_chart_report(chart, &json, &len, &err) == TILE57_OK) printf("%.*s\n", (int)len, json);
+        tile57_free(json);
+        tile57_chart_close(chart);
+    }
+    see {tile57_enc_report tile57_chart_get_info}
+    zig {
+        function {tile57.Chart.openFile tile57.Chart.report}
+        errors tile57.Chart.openFile {AccessDenied AntivirusInterference AttrTooDeep BadAsciiDigit BadAsciiInt BadFeatureRecord BadLeader BadPathName BadRecordLength Canceled ConnectionResetByPeer DeviceBusy EndOfRecords FieldOutOfBounds FileBusy FileLocksUnsupported FileNotFound FileTooBig InputOutput InvalidArchive IoFailed IsDir LockViolation MissingField MissingFieldTerminator ModifyMissingFeature ModifyMissingSpatial NameTooLong NetworkNotFound NoDevice NoFeatures NoSpaceLeft NotADDR NotDir NotFound NotOpenForReading NotS101 OutOfMemory PathAlreadyExists PermissionDenied PipeBusy ProcessFdQuotaExceeded ReadFailed ReadOnlyFileSystem ShortLeader SocketUnconnected StreamTooLong SymLinkLoop SystemFdQuotaExceeded SystemResources TooManyAttributes Unexpected UnknownRUIN UpdateAsBase WouldBlock}
+        errors tile57.Chart.report {OutOfMemory}
+        synopsis {pub fn Chart.openFile(io: std.Io, path: []const u8, rules_dir: ?[]const u8) !*Chart}
+        synopsis {pub fn Chart.report(self: *Chart, a: std.mem.Allocator) !SetReport}
+        description {`Chart.openFile` opens an archive, or a source chart of either format with the updates beside it. `report` is the same for both.}
+        code {
+            fn isComplete(arena: std.mem.Allocator) !bool {
+                var chart = try tile57.Chart.openFile(io, "US5MD1MC.000", null);
+                defer chart.deinit();
+                return (try chart.report(arena)).complete();
             }
         }
     }
@@ -126,7 +163,7 @@ command tile57_chart_scamin {
     see {tile57_style_build}
     zig {
         function {tile57.Chart.scamin}
-        errors tile57.Chart.scamin {OutOfMemory}
+        errors tile57.Chart.scamin {AccessDenied AntivirusInterference AttrTooDeep BadAsciiDigit BadAsciiInt BadFeatureRecord BadLeader BadPathName BadRecordLength Canceled ConnectionResetByPeer DeviceBusy EndOfRecords FieldOutOfBounds FileBusy FileLocksUnsupported FileNotFound FileTooBig InputOutput IsDir LockViolation MissingField MissingFieldTerminator ModifyMissingFeature ModifyMissingSpatial NameTooLong NetworkNotFound NoDevice NoFeatures NoSpaceLeft NotADDR NotDir NotOpenForReading NotS101 OutOfMemory PathAlreadyExists PermissionDenied PipeBusy ProcessFdQuotaExceeded ReadFailed ReadOnlyFileSystem ShortLeader SocketUnconnected StreamTooLong SymLinkLoop SystemFdQuotaExceeded SystemResources TooManyAttributes Unexpected UnknownRUIN UpdateAsBase WouldBlock}
         synopsis {pub fn Chart.scamin(self: *Chart) ![]u32}
         description {The call gives the distinct SCAMIN denominators of the chart. Free the slice with `tile57.freeBytes(std.mem.sliceAsBytes(values))`.}
         code {
@@ -286,6 +323,8 @@ command tile57_mariner_defaults {
     synopsis {void tile57_mariner_defaults(tile57_mariner *m);}
     summary {Fills a `tile57_mariner` with the default display settings.}
     description {
+        The defaults are for smaller boats, and not the ones of S-52: the safety contour and the safety depth are 10 m (S-52 has 30 m), and the dangers in shallow water are on. A danger between 10 and 30 m has only its own symbol, and no danger mark (ISODGR01), until `safety_contour` is deeper.
+
         The `tile57_mariner` struct has the S-52 display settings of the mariner: the colour scheme, the contours and the safety depth, the depth unit, the display categories, the text groups, the boundary and point styles, the date, and the sizes. The view renders read it at each call, and `tile57_style_build` writes it into a style. Start from the defaults and change the fields that your user interface sets. `date_view` is an empty string, which means today.
 
         A field that a newer release adds goes at the end of the struct, and a value of 0 in it keeps the old behavior.
@@ -384,7 +423,7 @@ command tile57_chart_pdf {
     synopsis {tile57_status tile57_chart_pdf(tile57_chart *chart, double lon, double lat, double zoom, uint32_t width, uint32_t height, const tile57_mariner *m, uint8_t **out, size_t *out_len, tile57_error *err);}
     summary {Renders a view of one chart as a vector PDF of one page.}
     description {
-        One pixel is one point (72 dpi). The PDF has vector fills, strokes, and text as glyph outlines. The same input gives the same bytes. The arguments are those of `tile57_chart_png`.
+        One pixel is one point (72 dpi). The engine sizes a symbol for a pixel of 1/96 inch, so a page printed at 75% has the symbols at their true size. The PDF has vector fills, strokes, and text as glyph outlines. The same input gives the same bytes. The arguments are those of `tile57_chart_png`.
     }
     returns {The PDF in `*out` and `*out_len`. Free it with `tile57_free`.}
     status TILE57_ERR_BADARG {An argument is NULL, or WIDTH or HEIGHT is 0 or more than 16,384.}

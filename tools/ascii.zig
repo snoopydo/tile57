@@ -27,7 +27,7 @@ fn loadFallbackFont(io: std.Io, a: std.mem.Allocator) void {
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 3) {
         std.debug.print("usage: tile57 ascii <cell.000|bundle.pmtiles> --view <lon,lat,zoom> [--size COLSxROWS (default: terminal size)] [--palette day|dusk|night] [--ansi] [--tui] [--kitty] [--rules DIR]\n", .{});
-        return;
+        std.process.exit(2);
     }
     const path = args[2];
     var cols: u32 = 100;
@@ -93,13 +93,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
         break :blk true;
     };
     if (is_dir) {
-        std.debug.print("ENC_ROOT live rendering removed — bake first:\n  tile57 bake {s} -o <out>\n  tile57 ascii <out>/tiles/chart.pmtiles --view ...\n", .{path});
-        return;
+        std.debug.print("ENC_ROOT live rendering removed — bake first:\n  tile57 bake {s} -o <out>\n  tile57 ascii <out>/<CHART>/<CHART>.pmtiles --view ...\n", .{path});
+        std.process.exit(1);
     }
-    const c = if (std.mem.endsWith(u8, path, ".pmtiles")) blk: {
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
-        break :blk chart.Chart.openBytes(data, .pmtiles, rules) catch return usageErr("cannot open bundle");
-    } else chart.Chart.openPath(path, rules, false) catch return usageErr("cannot open source");
+    const c = chart.Chart.openFile(io, path, rules) catch |e| common.fail(path, e);
     defer c.deinit();
 
     loadFallbackFont(io, a);

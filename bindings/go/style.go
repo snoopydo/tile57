@@ -64,14 +64,16 @@ type Mariner struct {
 	BoundaryStyle                                           BoundaryStyle
 	SimplifiedPoints, ShowFullSectorLines                   bool
 	TextNames, ShowLightDescriptions, TextOther             bool
+	OfficialText                                            bool // labels in the form of the S-101 rules ("by Six", "S"), not "Six" and "sand"
 	DateDependent, HighlightDateDependent                   bool
-	DateView                                                string  // "YYYYMMDD" or "" (today)
+	DateView                                                string  // "YYYYMMDD", "today", or "" (no viewing date)
 	IgnoreScamin                                            bool    // ?ignoreScamin: drop SCAMIN gating, show all in-band
 	ScaminFilterGate                                        bool    // one live-filtered *_scamin layer per render-type instead of per-value buckets
 	ShowOverscale                                           bool    // S-52 §10.1.10 AP(OVERSC01) overscale indication (default true)
 	SizeScale                                               float64 // physical-scale multiplier for icon/line/text sizes (1.0 = verbatim)
 	TextSizeScale                                           float64 // extra multiplier for TEXT labels on top of SizeScale (0 reads as 1.0)
 	SoundingSizeScale                                       float64 // extra multiplier for SOUNDINGS on top of SizeScale (0 reads as 1.0)
+	ShallowPattern                                          bool    // S-52 PresLib 10.5.7: the DIAMOND1 pattern on water that is not deeper than the safety contour
 	DeviceScale                                             float64 // device px per reference px: the HiDPI density the SURFACE paths are drawn at (0 reads as 1.0)
 	Soundings                                               SoundingsMode
 	ViewingGroupsOff                                        []int32 // S-52 §14.5 DENY-LIST: vg ids turned OFF (nil/empty = show all)
@@ -239,6 +241,7 @@ func (m Mariner) toC(arena *cArena) C.tile57_mariner {
 	c.text_names = C.bool(m.TextNames)
 	c.show_light_descriptions = C.bool(m.ShowLightDescriptions)
 	c.text_other = C.bool(m.TextOther)
+	c.official_text = C.bool(m.OfficialText)
 	c.date_dependent = C.bool(m.DateDependent)
 	c.highlight_date_dependent = C.bool(m.HighlightDateDependent)
 	for i := 0; i < len(m.DateView) && i < 8; i++ {
@@ -252,6 +255,7 @@ func (m Mariner) toC(arena *cArena) C.tile57_mariner {
 	c.sounding_size_scale = C.double(m.SoundingSizeScale)
 	c.device_scale = C.double(m.DeviceScale)
 	c.soundings = C.uint8_t(m.Soundings)
+	c.shallow_pattern = C.bool(m.ShallowPattern)
 	// Viewing-group deny-list: arena-owned C array so no Go pointer crosses into C.
 	vgOffPtr, vgOffN := arena.int32Array(m.ViewingGroupsOff)
 	c.viewing_groups_off = vgOffPtr
@@ -284,6 +288,7 @@ func marinerFromC(c *C.tile57_mariner) Mariner {
 		TextNames:                  bool(c.text_names),
 		ShowLightDescriptions:      bool(c.show_light_descriptions),
 		TextOther:                  bool(c.text_other),
+		OfficialText:               bool(c.official_text),
 		DateDependent:              bool(c.date_dependent),
 		HighlightDateDependent:     bool(c.highlight_date_dependent),
 		IgnoreScamin:               bool(c.ignore_scamin),
@@ -294,6 +299,7 @@ func marinerFromC(c *C.tile57_mariner) Mariner {
 		SoundingSizeScale:          float64(c.sounding_size_scale),
 		DeviceScale:                float64(c.device_scale),
 		Soundings:                  SoundingsMode(c.soundings),
+		ShallowPattern:             bool(c.shallow_pattern),
 	}
 	var dv []byte
 	for i := 0; i < len(c.date_view); i++ {

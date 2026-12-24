@@ -7,6 +7,7 @@ const chart = @import("chart");
 const compose = @import("compose"); // the runtime compositor, for a whole baked library
 const catalog_embed = @import("catalog"); // embedded portrayal assets (colour profile)
 const common = @import("common.zig");
+const fitview = @import("fitview.zig");
 const Flags = common.Flags;
 const usageErr = common.usageErr;
 
@@ -14,6 +15,9 @@ const usageErr = common.usageErr;
 // src/chart.zig — env/IO live in C). NULL -> the embedded profile.
 extern fn tg_colorprofile_override(len: *usize) callconv(.c) ?[*]const u8;
 const resolveRulesDir = common.resolveRulesDir;
+
+const View = fitview.View;
+const fitView = fitview.fitView;
 
 /// Every *.pmtiles under `dir`, recursively — the charts a baked library's
 /// compositor is opened over.
@@ -32,6 +36,7 @@ fn archivePaths(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const []co
 
 // tile57 png|pdf <cell.000 | bundle.pmtiles> <z> <x> <y> -o <out> [flags]  (one tile)
 // tile57 png|pdf <source> --view <lon,lat,zoom> --size WxH -o <out> [flags] (a view)
+// tile57 png|pdf <baked-dir> --size WxH -o <out> [flags] (the whole library: fitView)
 // tile57 png|pdf <baked-library-dir> --view <lon,lat,zoom> -o <out> [flags]  (composed)
 // The render-engine pixel path: parse + portray a cell (or replay a baked
 // PMTiles bundle), drive the engine through PixelSurface -> RasterCanvas ->
@@ -71,8 +76,9 @@ fn loadFallbackFont(io: std.Io, a: std.mem.Allocator) void {
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output: render.pixel.Output) !void {
     if (args.len < 4) {
         std.debug.print("usage: tile57 {s} <cell.000|bundle.pmtiles> <z> <x> <y> -o <out> [--size N] [--palette day|dusk|night] [--rules DIR] [--dq] [--meta] [--scale F]\n" ++
-            "       tile57 {s} <source> --view <lon,lat,zoom> --size WxH -o <out> [flags]\n", .{ @tagName(output), @tagName(output) });
-        return;
+            "       tile57 {s} <source> --view <lon,lat,zoom> --size WxH -o <out> [flags]\n" ++
+            "       tile57 {s} <baked-dir> --size WxH -o <out> [flags]    (no --view: the whole library)\n", .{ @tagName(output), @tagName(output), @tagName(output) });
+        std.process.exit(2);
     }
     const path = args[2];
     const tile_mode = args[3].len > 0 and args[3][0] != '-';
@@ -93,7 +99,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
     var rules: ?[]const u8 = null;
     var dq = false;
     var size_scale: f64 = 1.0; // physical-size multiplier (S-52 mm -> true mm)
-    var view: ?struct { lon: f64, lat: f64, zoom: f64 } = null;
+    var view: ?View = null;
     // Mariner settings (defaults match the app: other ON for spot soundings).
     var m = render.resolve.Settings{ .display_other = true };
     var f = Flags{ .args = args, .i = if (tile_mode) 5 else 2 };
@@ -139,7 +145,6 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
     else
         .day;
     const out = out_path orelse return usageErr("-o <out.png> is required");
-    if (!tile_mode and view == null) return usageErr("--view lon,lat,zoom is required without z x y");
 
     // Baked tiles are the only multi-cell path: an ENC_ROOT is baked first, then
     // rendered — either one chart's .pmtiles (tile replay) or, for a whole baked
@@ -150,15 +155,24 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
         break :blk true;
     };
     if (is_dir) {
-        const v = view orelse return usageErr("a baked library directory needs --view lon,lat,zoom");
+        if (tile_mode and view == null) return usageErr("a baked library directory needs --view lon,lat,zoom");
         const paths = try archivePaths(io, a, path);
         if (paths.len == 0) {
+            const v = view orelse {
+                std.debug.print("no *.pmtiles under {s} — bake first:\n  tile57 bake {s} -o <out>\n", .{ path, path });
+                std.process.exit(1);
+            };
             std.debug.print("no *.pmtiles under {s} — bake first:\n  tile57 bake {s} -o <out>\n  tile57 {s} <out> --view {d},{d},{d} -o {s}\n", .{ path, path, @tagName(output), v.lon, v.lat, v.zoom, out });
-            return;
+            std.process.exit(1);
         }
         const src = (compose.ComposeSource.openFiles(io, a, paths, null) catch return usageErr("cannot open the baked library")) orelse
-            return usageErr("no chart in the library carries coverage");
+            {
+                std.debug.print("error: no chart in the library carries coverage, or its producer withdrew each one\n", .{});
+                std.process.exit(1);
+            };
         defer src.deinit();
+        // With no --view, the picture shows the whole library.
+        const v = view orelse fitView(src.bounds, src.maxz, size_w, size_h);
         m.data_quality = dq;
         m.size_scale = size_scale;
         const settings = m;
@@ -171,8 +185,9 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
 
     const from_bundle = std.mem.endsWith(u8, path, ".pmtiles");
     if (from_bundle and view == null) return usageErr("a .pmtiles source needs --view");
+    if (!tile_mode and view == null) return usageErr("--view lon,lat,zoom is required without z x y");
 
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+    const data: []const u8 = if (from_bundle) try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) else "";
     var cell: engine.s57.Cell = undefined;
     var streams: []const ?[]const u8 = &.{};
     if (!from_bundle) {
@@ -187,6 +202,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
         const pctx = engine.portray.Context{
             .safety_contour = m.safety_contour,
             .safety_depth = m.safety_depth,
+            .shallow_water_dangers = m.show_isolated_dangers_shallow,
             .shallow_contour = m.shallow_contour,
             .deep_contour = m.deep_contour,
             .plain_boundaries = m.boundary_style == .plain,
@@ -201,21 +217,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
         // are all English portraying as it did.
         var lctx = pctx;
         var lang_buf: [16]u8 = undefined;
-        if (engine.s101.dataset.detect(data)) {
-            const loaded = try engine.s101.native.parseDataset(a, data, readUpdates(io, a, path));
-            cell = loaded.cell;
-            if (m.preferred_language.len > 0) lctx.preferred_language = chartLanguage(a, loaded.adapted, m.preferred_language, &lang_buf);
-            streams = try engine.portray.portrayCellWithAdapted(a, &cell, loaded.adapted, resolveRulesDir(rules), lctx);
-        } else {
-            cell = try engine.s57.parseCellWithUpdates(a, data, readUpdates(io, a, path));
-            if (m.preferred_language.len > 0) {
-                const ad = try engine.s101.adapter.adaptCell(a, &cell);
-                lctx.preferred_language = chartLanguage(a, ad, m.preferred_language, &lang_buf);
-                streams = try engine.portray.portrayCellWithAdapted(a, &cell, ad, resolveRulesDir(rules), lctx);
-            } else {
-                streams = try engine.portray.portrayCellWith(a, &cell, resolveRulesDir(rules), lctx);
-            }
-        }
+        cell = (common.openChart(io, a, std.Io.Dir.cwd(), path, true) catch |e| common.fail(path, e)).cell;
+        const ad = try engine.s101.adapter.adaptCell(a, &cell);
+        if (m.preferred_language.len > 0) lctx.preferred_language = chartLanguage(a, ad, m.preferred_language, &lang_buf);
+        streams = try engine.portray.portrayCellWithAdapted(a, &cell, ad, resolveRulesDir(rules), lctx);
     }
     defer if (!from_bundle) cell.deinit();
 
@@ -233,10 +238,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
 
     const zoom: f64 = if (view) |v| v.zoom else @floatFromInt(z);
     var ps = if (view != null) blk: {
-        // 512-and-up outputs read as @2x (the CSS baseline is 256/tile).
-        const dpr: f32 = if (@min(size_w, size_h) >= 512) 2 else 1;
-        const zi = @round(zoom);
-        const pt = 256.0 * std.math.pow(f64, 2.0, zoom - zi) * dpr;
+        // A tile is 256 px wide at a whole zoom, as in the views of
+        // src/chart.zig. So the ground of a pixel depends only on the zoom:
+        // not on the size of the picture, and not on the kind of the source.
+        const pt = 256.0 * std.math.pow(f64, 2.0, zoom - @round(zoom));
         break :blk render.pixel.PixelSurface.initView(a, &colors, palette, &settings, zoom, size_w, size_h, @floatCast(pt), engine.tile.EXTENT);
     } else render.pixel.PixelSurface.init(a, &colors, palette, &settings, zoom, size_w, engine.tile.EXTENT);
 
@@ -258,6 +263,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
     defer store.deinit();
     ps.store = store.asStore();
     ps.output = output;
+    if (view != null) ps.cancelled_chart = if (from_bundle) blk: {
+        const cov = (chart.decodedCoverageFromArchive(a, data) catch null) orelse break :blk null;
+        break :blk if (cov.cancelled) cov.name else null;
+    } else if (cell.cancelled) std.fs.path.stem(path) else null;
 
     // Complex-linestyle table (idempotent; arena-backed — this run only).
     const ls_srcs = try a.alloc(style.LineStyleSrc, catalog_embed.linestyles.len);
@@ -271,7 +280,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
         const v = view.?;
         var rd = try engine.pmtiles.Reader.init(a, data);
         defer rd.deinit();
-        var vt = engine.scene.ViewTiles.init(v.lon, v.lat, v.zoom, size_w, size_h, ps.px_per_tile);
+        // Past the deepest zoom of the archive, the deepest tiles draw larger.
+        const level = chart.Chart.ViewLevel.of(v.zoom, rd.header.max_zoom);
+        ps.setStretch(level.stretch);
+        var vt = engine.scene.ViewTiles.initAt(v.lon, v.lat, level.z, size_w, size_h, ps.px_per_tile * level.stretch);
         const surf = ps.asSurface();
         try surf.beginScene(vt.z);
         const is_mlt = rd.header.tile_type == .mlt;
@@ -298,20 +310,4 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8, output:
     } else {
         std.debug.print("wrote {s}: tile {d}/{d}/{d}, {d}x{d}px, {d} draw ops, {d} bytes\n", .{ out, z, x, y, size_w, size_h, ps.ops.items.len, bytes.len });
     }
-}
-
-// Auto-discover a base cell's sequential .001.. update files beside it
-// (mirrors explore.exReadUpdates + the streaming chart loader). Missing file =
-// end of chain; a non-.000 source has no updates.
-fn readUpdates(io: std.Io, a: std.mem.Allocator, base_path: []const u8) []const []const u8 {
-    if (!std.mem.endsWith(u8, base_path, ".000")) return &.{};
-    const stem = base_path[0 .. base_path.len - 4];
-    var list = std.ArrayList([]const u8).empty;
-    var u: u32 = 1;
-    while (u <= 999) : (u += 1) {
-        const upn = std.fmt.allocPrint(a, "{s}.{d:0>3}", .{ stem, u }) catch break;
-        const ub = std.Io.Dir.cwd().readFileAlloc(io, upn, a, .unlimited) catch break;
-        list.append(a, ub) catch break;
-    }
-    return list.items;
 }

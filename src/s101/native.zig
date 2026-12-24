@@ -43,10 +43,29 @@ pub const Loaded = struct {
 /// chain. On a non-S-101 base returns `error.NotS101` so the caller can fall through
 /// to the S-57 reader.
 pub fn parseDataset(gpa: Allocator, base: []const u8, updates: []const []const u8) !Loaded {
+    return parseResults(gpa, base, updates, null);
+}
+
+/// parseDataset, with the result of each update in `results`, which has the
+/// length of `updates`.
+pub fn parseResults(gpa: Allocator, base: []const u8, updates: []const []const u8, results: ?[]s57.UpdateResult) !Loaded {
     if (!dataset.detect(base)) return error.NotS101;
-    var ds = try dataset.parseWithUpdates(gpa, base, updates);
+    var ds = try dataset.parseResults(gpa, base, updates, results);
     defer ds.deinit(); // the shell dupes everything it keeps into its own arena
-    return assemble(gpa, &ds);
+    var l = try assemble(gpa, &ds);
+    errdefer l.cell.deinit();
+    // A feature with a class code that no table names is left out.
+    if (l.cell.features.len == 0 and ds.features.len > 0) return error.NoFeatures;
+    l.cell.updates_applied = ds.updates_applied;
+    l.cell.cancelled = ds.cancelled;
+    l.cell.missing_records = ds.missing_records;
+    // The identity in the fields of the S-57 one, so a reader of the cell does
+    // not ask which format the chart has. DSED gives the edition before its dot.
+    const ca = l.cell.arena.allocator();
+    l.cell.dsid.dsnm = try ca.dupe(u8, ds.dsnm);
+    l.cell.dsid.edtn = try ca.dupe(u8, ds.dsed[0 .. std.mem.indexOfScalar(u8, ds.dsed, '.') orelse ds.dsed.len]);
+    l.cell.dsid.updn = try std.fmt.allocPrint(ca, "{d}", .{ds.update});
+    return l;
 }
 
 fn combineOrnt(a: u8, b: u8) u8 {
@@ -72,6 +91,18 @@ fn surrogateObjl(class: []const u8) u16 {
     if (eql(u8, class, "ShorelineConstruction")) return 122; // SLCONS
     if (std.mem.startsWith(u8, class, "Light") and !eql(u8, class, "Lighthouse")) return 75; // LIGHTS (range rings)
     return 0;
+}
+
+/// The S-57 object class that the safety contour of a depth area edge reads for
+/// an S-101 class (s57.safety), or the surrogate of the class.
+fn safetyObjl(class: []const u8, objl: u16) u16 {
+    const classes = [_]struct { []const u8, u16 }{
+        .{ "UnsurveyedArea", 154 }, .{ "DockArea", 45 }, .{ "LockBasin", 79 },
+        .{ "River", 114 },          .{ "Lake", 69 },     .{ "Canal", 23 },
+        .{ "Gate", 61 },            .{ "Dam", 38 },      .{ "Causeway", 26 },
+    };
+    for (classes) |c| if (std.mem.eql(u8, class, c[0])) return c[1];
+    return objl;
 }
 
 /// S-101 simple-attribute name -> the S-57 attribute code `scene.zig`'s special-case
@@ -199,7 +230,7 @@ fn assemble(gpa: Allocator, ds: *dataset.Dataset) !Loaded {
             if (at.paix != 0) continue; // only top-level simple attrs surrogate
             const nm = ds.attrName(at) orelse continue;
             if (surrogateAttr(nm)) |code| {
-                const v = std.mem.trim(u8, at.val, " ");
+                const v = adapter.trimValue(at.val);
                 if (v.len > 0) try s57attrs.append(a, .{ .code = code, .value = try a.dupe(u8, v) });
             }
         }
@@ -267,13 +298,19 @@ fn assemble(gpa: Allocator, ds: *dataset.Dataset) !Loaded {
         for (f.refs) |ref| if (ref.name.rcnm == VE) try coast_edges.put(a, ref.name.rcid, {});
     }
 
+    const safety_codes = try a.alloc(u16, features.items.len);
+    for (safety_codes, pick_classes.items, features.items) |*c, class, f| c.* = safetyObjl(class, f.objl);
+
     // FOID -> feature index (feature-to-feature association resolution).
     var foid_index: std.AutoHashMapUnmanaged(u64, usize) = .{};
     for (features.items, 0..) |f, i| {
         if (f.foid != 0) try foid_index.put(a, f.foid, i);
     }
 
+    const own = try a.create([]adapter.Adapted);
+    own.* = adapted.items;
     const cell = s57.Cell{
+        .native_adapted = @ptrCast(own),
         .params = .{ .comf = @intFromFloat(ds.params.cmfx), .somf = @intFromFloat(ds.params.cmfz), .cscl = chart_cscl },
         .vectors = vectors.items,
         .features = features.items,
@@ -281,6 +318,7 @@ fn assemble(gpa: Allocator, ds: *dataset.Dataset) !Loaded {
         .edges = edges,
         .sounding_vecs = sounding_vecs,
         .coast_edges = coast_edges,
+        .safety_edges = try s57.safety.edges(a, gpa, features.items, safety_codes),
         .foid_index = foid_index,
         .native = true,
         .pick_class = pick_classes.items,
@@ -428,7 +466,7 @@ fn buildNodeAt(a: Allocator, ds: dataset.Dataset, attrs: []const dataset.Attr, p
                 try child_lists.append(a, list);
             }
         } else {
-            const v = std.mem.trim(u8, at.val, " ");
+            const v = adapter.trimValue(at.val);
             if (v.len == 0) continue; // a blank simple attr means "absent"
             try appendSimple(a, &simple, name, v);
         }

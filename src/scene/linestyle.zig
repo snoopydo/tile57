@@ -19,15 +19,13 @@ const SYMBOL_SCALE: f64 = @import("render").sndfrm.SYMBOL_SCALE;
 // "on" runs as line segments + each embedded symbol as a point rotated to the local
 // tangent. Mirrors Go bake/complexline.go + linestyle_catalog.go. The mm geometry is
 // parsed by style.parseLineStyle; the baker converts it to Info at the PresLib
-// FEATURE scale (ls_px_per_mm) and registers it before baking.
+// FEATURE scale (LINESTYLE_PX_PER_MM) and registers it before baking.
 
-const ls_feature_scale: f64 = 0.01 / 0.35278; // px per 0.01-mm PresLib unit (= SYMBOL_SCALE)
-const ls_px_per_mm: f64 = 100.0 * ls_feature_scale; // mm -> screen px
 /// The mm->px feature scale the baker must apply when building an Info from the raw
 /// millimetre LineStyles geometry (style.parseLineStyle), so the tessellator and the
-/// table agree. Differs from the symbol-scale style.analysePattern uses for the
-/// client linestyles.json.
-pub const LINESTYLE_PX_PER_MM = ls_px_per_mm;
+/// table agree. style.analysePattern uses the same scale for the client
+/// linestyles.json.
+pub const LINESTYLE_PX_PER_MM: f64 = SYMBOL_SCALE * 100.0;
 
 pub const Symbol = struct { name: []const u8, offset_px: f64 };
 pub const Info = struct {
@@ -36,6 +34,13 @@ pub const Info = struct {
     symbols: []const Symbol,
     color_token: []const u8,
     width_px: f64,
+
+    /// The color of the dashes. A named line style has its own pen, so the
+    /// color of an earlier LineStyle instruction does not apply to it.
+    /// `fallback` is for a style with no pen color.
+    pub fn pen(self: Info, fallback: []const u8) []const u8 {
+        return if (self.color_token.len > 0) self.color_token else fallback;
+    }
 };
 
 // Set once by the baker before tile generation; read-only during the parallel bake
@@ -137,6 +142,7 @@ fn lsSubPathByArc(a: Allocator, rp: []const tile.FPoint, rarc: []const f64, d0_i
 /// are multiplied by `size_scale`, so spacing and brick size both scale with the
 /// display (vector.zig scales the brick to match) and the BAKED tiles stay
 /// display-independent. `size_scale <= 0` (bake / CLI) collapses to 1.0.
+/// `color` is the pen of a style that has none (Info.pen).
 pub fn drawComplexRun(a: Allocator, rp: []const tile.FPoint, arc0: f64, info: Info, color: []const u8, size_scale: f64, emit_symbols: bool, surf: rs.Surface) !void {
     if (rp.len < 2) return;
     const ext: f64 = @floatFromInt(tile.EXTENT);
@@ -162,7 +168,7 @@ pub fn drawComplexRun(a: Allocator, rp: []const tile.FPoint, arc0: f64, info: In
             for (sub, 0..) |spt, i| seg[i] = tile.quantizeF(spt);
             const segparts = try a.alloc([]const mvt.Point, 1);
             segparts[0] = seg;
-            try surf.strokeLine(color, info.width_px, .solid, segparts, null);
+            try surf.strokeLine(info.pen(color), info.width_px, .solid, segparts, null);
         }
         if (!emit_symbols) continue;
         for (info.symbols) |sym| { // embedded symbols -> tangent-rotated points
@@ -207,7 +213,7 @@ pub fn drawComplexLine(a: Allocator, parts: []const []s57.LonLat, info: Info, li
                 // BAKE: store the clipped run un-tessellated (display-independent).
                 const qpts = try a.alloc(mvt.Point, run.points.len);
                 for (run.points, 0..) |p, i| qpts[i] = tile.quantizeF(p);
-                try surf.storeComplexRun(line_style, color, info.width_px, run.arc0, qpts);
+                try surf.storeComplexRun(line_style, info.pen(color), info.width_px, run.arc0, qpts);
             } else {
                 // LIVE / CLI render: walk the period at this surface's display scale.
                 try drawComplexRun(a, run.points, run.arc0, info, color, ss, emit_symbols, surf);

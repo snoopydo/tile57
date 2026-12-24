@@ -6,7 +6,8 @@
 // imports it and works in Go only, never touching cgo, the header, or the Zig build.
 //
 // Requirements: CGO (CGO_ENABLED=1) and the static library. Build it once from the
-// repo root with `zig build`, producing zig-out/lib/libtile57.a — the cgo directives
+// repo root with `zig build`, producing zig-out/lib/libtile57.a (tile57.lib on
+// Windows) — the cgo directives
 // below link it by a path relative to this package, so an importing module needs a
 // `replace` pointing at a local checkout (see this package's README).
 //
@@ -23,7 +24,8 @@ package tile57
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../include
-#cgo LDFLAGS: ${SRCDIR}/../../zig-out/lib/libtile57.a -lm -lpthread
+#cgo !windows LDFLAGS: ${SRCDIR}/../../zig-out/lib/libtile57.a -lm -lpthread
+#cgo windows LDFLAGS: -L${SRCDIR}/../../zig-out/lib -ltile57 -lm -lpthread
 #include <stdlib.h>
 #include "tile57.h"
 */
@@ -148,6 +150,23 @@ func OpenBytes(pmtiles []byte) (*Source, error) {
 		return nil, statusError(st, &cerr)
 	}
 	return &Source{ptr: ptr}, nil
+}
+
+// Report says what is in the chart: the update that it is at, and each update
+// that is not in it, from the report that the bake wrote in the archive.
+func (s *Source) Report() (*Report, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr == nil {
+		return nil, ErrSourceClosed
+	}
+	var out *C.uint8_t
+	var outLen C.size_t
+	var cerr C.tile57_error
+	if st := C.tile57_chart_report(s.ptr, &out, &outLen, &cerr); st != C.TILE57_OK {
+		return nil, statusError(st, &cerr)
+	}
+	return decodeReport(out, outLen)
 }
 
 // ChartInfo is a chart's fixed metadata — zoom range, bands, bounds, a good

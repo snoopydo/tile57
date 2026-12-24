@@ -25,7 +25,12 @@ const std = @import("std");
 /// scene.augmentV3. The style's filters and sort keys read the precomputes;
 /// a /2 archive under a /3 style renders, but SCAMIN-gates nothing and sorts
 /// by tile order.
-pub const SCHEMA_VERSION = "tile57/3";
+/// tile57/4 = /3 plus the results of the danger rules: an OBSTRN, WRECKS, or
+/// UWTROC has `danger`, and its marks are in the tile one time for each result
+/// (`danger_lo`, `danger_hi`, `danger_deep`). `iso` is gone. A /3 archive under
+/// a /4 style shows each danger that it cannot tell apart in Display Base
+/// (mariner.dangerMustShow). A /3 style on a /4 archive draws each result.
+pub const SCHEMA_VERSION = "tile57/4";
 
 // MapLibre style.json generation lives in maplibre.zig.
 pub const Options = @import("maplibre.zig").Options;
@@ -153,7 +158,8 @@ pub fn colorTablesJson(alloc: std.mem.Allocator, xml: []const u8) ![]u8 {
 // converts mm dimensions to screen px (×100: 1 mm = 100 symbol units). The f32→f64
 // promotion must match Go's `float64(DefaultPxPerSymbolUnit)` to stay byte-exact.
 const default_px_per_symbol_unit: f32 = 0.01 / 0.26458;
-const linestyle_px_per_mm: f64 = @as(f64, default_px_per_symbol_unit) * 100.0;
+/// CSS px in one mm: the scale of the lines and of the symbols.
+pub const linestyle_px_per_mm: f64 = @as(f64, default_px_per_symbol_unit) * 100.0;
 
 /// One raw LineStyles/*.xml input: `id` is the file stem, `xml` the file bytes.
 pub const LineStyleSrc = struct { id: []const u8, xml: []const u8 };

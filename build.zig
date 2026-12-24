@@ -395,7 +395,12 @@ pub fn build(b: *std.Build) void {
     // LUA_USE_WINDOWS. The portray module is target-agnostic (it inherits each
     // consumer's target), but on a given host the lib + baker share this OS, so
     // gate the flag on the top-level target.
-    const lua_posix = target.result.os.tag != .windows;
+    // A program that takes the package for wasm32-wasi, such as the web
+    // build of tools/symbology, gets the same C flags as the wasm engine
+    // below: the sjlj lowering for Lua and libtess2, SQLite with no
+    // threads, and no pic.
+    const for_wasm = target.result.cpu.arch.isWasm();
+    const lua_posix = target.result.os.tag != .windows and !for_wasm;
 
     // Foundational packages, mirroring the Go oracle's pkg layout. Pure Zig (no
     // libc/Lua) and target-agnostic: they omit target/optimize so the same module
@@ -428,6 +433,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "numcast", .module = numcast_mod },
         },
     });
+    // The writer of s57 checks object class and attribute codes against the
+    // code table of the catalogue.
+    s57_mod.addAnonymousImport("s57codes_json", .{ .root_source_file = b.path("vendor/s101/s57codes.json") });
     const s101_mod = b.addModule("s101", .{
         .root_source_file = b.path("src/s101/s101.zig"),
         .imports = &.{.{ .name = "s57", .module = s57_mod }},
@@ -462,7 +470,7 @@ pub fn build(b: *std.Build) void {
         }
     }.f;
     addFont(b, render_mod);
-    addTess(b, render_mod, target, false);
+    addTess(b, render_mod, target, for_wasm);
 
     // Integer computational geometry (src/geometry/): the Martinez polygon boolean +
     // the coverage-clipped best-available partition. Pure (std-only); the scene
@@ -520,13 +528,13 @@ pub fn build(b: *std.Build) void {
     const portray_mod = b.addModule("portray", .{
         .root_source_file = b.path("src/portray/portray.zig"),
         .link_libc = true,
-        .pic = true,
+        .pic = !for_wasm,
         .imports = &.{
             .{ .name = "s57", .module = s57_mod },
             .{ .name = "s101", .module = s101_mod },
         },
     });
-    addLua(b, portray_mod, .{ .posix = lua_posix, .ios = target.result.os.tag == .ios });
+    addLua(b, portray_mod, .{ .posix = lua_posix, .ios = target.result.os.tag == .ios, .wasm = for_wasm });
     // Embed the S-101 Lua rules (216 framework + feature-class files) so the Lua
     // `require` searcher in lua_shim.c can load them from memory — tile57 portrays
     // S-57 cells with no on-disk catalogue. An explicit rules dir still overrides.
@@ -570,7 +578,7 @@ pub fn build(b: *std.Build) void {
     const raster_mod = b.addModule("raster", .{
         .root_source_file = b.path("src/raster/raster.zig"),
         .link_libc = true,
-        .pic = true,
+        .pic = !for_wasm,
         // The RNC bake writes the same per-chart archive the ENC bake does:
         // PMTiles + PNG tiles (tiles) carrying the chart's own coverage
         // (coverage, over s57's integer lon/lat point).
@@ -580,7 +588,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "s57", .module = s57_mod },
         },
     });
-    addSqlite(b, raster_mod, false);
+    addSqlite(b, raster_mod, for_wasm);
 
     // All pure packages, imported by name into engine / libtile57.a / the baker.
     // (portray is libc, wired separately into the lib + baker only.)
@@ -675,6 +683,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // Lua's os.clock on wasi: clock(3) is in an emulation library.
+    if (for_wasm) tile57_mod.linkSystemLibrary("wasi-emulated-process-clocks", .{});
     addPkgs(tile57_mod, &pure_pkgs);
     tile57_mod.addImport("portray", portray_mod);
     tile57_mod.addImport("sprite", sprite_mod); // sprite/pattern atlas generation
@@ -738,7 +748,8 @@ pub fn build(b: *std.Build) void {
     // chart.zig draws views with the embedded catalogue: without this
     // import, a Zig consumer that calls Chart.renderView does not compile.
     tile57_mod.addImport("catalog", catalog_embed);
-    const lib = b.addLibrary(.{ .name = "tile57", .linkage = .static, .root_module = lib_mod });
+    const shared_lib = b.option(bool, "shared", "Build libtile57 as a shared library (default: static archive)") orelse false;
+    const lib = b.addLibrary(.{ .name = "tile57", .linkage = if (shared_lib) .dynamic else .static, .root_module = lib_mod });
     // Android cross-compile: point the C deps at the NDK sysroot (see -Dandroid-ndk).
     if (android_libc) |libc| lib.setLibCFile(libc);
     // The archive for zig-package consumers (lookout-core links it into its own
@@ -761,7 +772,7 @@ pub fn build(b: *std.Build) void {
     // tablet (arm-linux-gnueabihf / aarch64-linux-gnu) — uses this step to get
     // just the archive without the CLI.
     const lib_only_step = b.step("lib", "Build only libtile57.a for the target");
-    if (target.result.os.tag == .macos) {
+    if (target.result.os.tag == .macos and !shared_lib) {
         // Apple's ld64 rejects 64-bit mach-o archive members whose offsets aren't
         // 8-byte aligned, and Zig's archiver doesn't align them — so the raw
         // `zig build` archive fails to link into the CGO host ("... not 8-byte
@@ -824,6 +835,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "auxfiles", .module = auxfiles_mod },
         },
     });
+    chart_mod.addImport("errors", errors_mod); // the text of an open that failed
     chart_mod.addImport("style", style_mod); // linestyle XML analysis
     chart_mod.addImport("coverage", coverage_mod); // embedded-coverage attach on PMTiles opens
     chart_mod.addImport("compose", compose_mod); // compose-backed view renders
@@ -851,6 +863,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "render", .module = render_mod }, // renderpng pixel path
             .{ .name = "chart", .module = chart_mod }, // ENC_ROOT view renders
             .{ .name = "raster", .module = raster_mod }, // `raster info`
+            .{ .name = "errors", .module = errors_mod }, // the text of an open that failed
             .{ .name = "buildinfo", .module = buildinfo_mod }, // the VERSION banner
         },
     });
@@ -1093,9 +1106,107 @@ pub fn build(b: *std.Build) void {
         });
         ref_mod.addImport("tile57", tile57_mod);
         // LLD: the linker of Zig does not take the .sframe of a host crt1.o.
-        const ref_test = b.addTest(.{ .root_module = ref_mod, .use_llvm = true, .use_lld = true });
+        // LLD cannot link Mach-O, so macOS keeps the default linker.
+        const ref_test = b.addTest(.{ .root_module = ref_mod, .use_llvm = true, .use_lld = if (target.result.os.tag == .macos) null else true });
         b.step("ref-zig", "Compile the Zig examples of the reference, and print the error sets")
             .dependOn(&b.addRunArtifact(ref_test).step);
+    }
+
+    // The spec cases on tile57, in the ztcl interpreter. The cases are in the
+    // spec suite, a repository of its own: the runner finds it with --suite
+    // DIR, TILE57_SPEC_SUITE, or ./spec-suite, and with none it prints one
+    // line and exits with 0. The runner is a package of its own
+    // (tools/spec/), so that only this step fetches and builds ztcl: this
+    // build never names the dependency. The child build shares the cache of
+    // this build.
+    {
+        const spec = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run", "--release=safe" });
+        spec.setCwd(b.path("tools/spec"));
+        // The packages of the child go to zig-pkg/ at the repo root, beside
+        // the packages of this build, and outside tools/ (zig fmt --check).
+        // The path is relative: the package fetch takes no absolute one.
+        spec.setEnvironmentVariable("ZIG_LOCAL_PKG_DIR", "../../zig-pkg");
+        spec.addArg("--cache-dir");
+        spec.addDirectoryArg(std.Build.LazyPath.cache_root);
+        // -Dspec-maplibre builds the MapLibre adapter of the runner. Only
+        // then does the child build fetch charttable.
+        if (b.option(bool, "spec-maplibre", "Build the MapLibre adapter of the spec runner (fetches charttable)") orelse false)
+            spec.addArg("-Dmaplibre=true");
+        spec.addArg("--");
+        spec.addPassthruArgs();
+        spec.has_side_effects = true;
+        b.step("spec", "Run the spec cases of a spec suite: zig build spec -- [--suite DIR] [--cells DIR]... [FILE|DIR]... [--json]").dependOn(&spec.step);
+    }
+
+    // The tests of the Tcl binding (bindings/tcl/), a package of its own for
+    // the same reason as the spec runner.
+    {
+        const tcl = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--release=safe" });
+        tcl.setCwd(b.path("bindings/tcl"));
+        tcl.setEnvironmentVariable("ZIG_LOCAL_PKG_DIR", "../../zig-pkg");
+        tcl.addArg("--cache-dir");
+        tcl.addDirectoryArg(std.Build.LazyPath.cache_root);
+        tcl.has_side_effects = true;
+        b.step("test-tcl", "Run the tests of the Tcl binding (bindings/tcl)").dependOn(&tcl.step);
+    }
+
+    // The symbology view (tools/symbology/), a ztk app. It is a package of
+    // its own, so that only this step fetches and builds ztk: this build
+    // never names the dependency. The child build shares the cache of this
+    // build.
+    {
+        const sym = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run", "--release=safe" });
+        sym.setCwd(b.path("tools/symbology"));
+        // The packages of the child go to zig-pkg/ at the repo root, as for
+        // the spec runner.
+        sym.setEnvironmentVariable("ZIG_LOCAL_PKG_DIR", "../../zig-pkg");
+        sym.addArg("--cache-dir");
+        sym.addDirectoryArg(std.Build.LazyPath.cache_root);
+        // -Dsymbology-headless builds ztk with the headless backend only,
+        // for a machine with no GUI library.
+        if (b.option(bool, "symbology-headless", "Build the symbology view with the headless backend of ztk only") orelse false)
+            sym.addArg("-Dheadless=true");
+        sym.addArg("--");
+        sym.addPassthruArgs();
+        sym.has_side_effects = true;
+        b.step("symbology", "Run the symbology view: zig build symbology -- [--headless] [ARGS]").dependOn(&sym.step);
+    }
+
+    // The tests of the symbology view: one program, and one process for each
+    // test file, side by side (tools/symbology/test/all.tcl). The program
+    // reads the Tcl files from the disk, so only a change of Zig builds it.
+    {
+        const make = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "install", "--release=safe", "-Ddev=true", "-Dheadless=true" });
+        make.setCwd(b.path("tools/symbology"));
+        make.setEnvironmentVariable("ZIG_LOCAL_PKG_DIR", "../../zig-pkg");
+        make.addArg("--cache-dir");
+        make.addDirectoryArg(std.Build.LazyPath.cache_root);
+        make.addArgs(&.{ "--prefix", "../../zig-out/symbology-test" });
+        make.has_side_effects = true;
+        const all = b.addSystemCommand(&.{ "tclsh", "tools/symbology/test/all.tcl", "zig-out/symbology-test/bin/tile57-symbology" });
+        all.setCwd(b.path("."));
+        all.step.dependOn(&make.step);
+        all.has_side_effects = true;
+        b.step("symbology-test", "Run each test file of the symbology view, side by side").dependOn(&all.step);
+    }
+
+    // The symbology view for a browser, from the same package: the web
+    // build of ztk with the tile57:: commands inside. Only this step and
+    // `symbology` fetch ztk.
+    {
+        const web = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "web", "--release=safe" });
+        web.setCwd(b.path("tools/symbology"));
+        web.setEnvironmentVariable("ZIG_LOCAL_PKG_DIR", "../../zig-pkg");
+        web.addArg("--cache-dir");
+        web.addDirectoryArg(std.Build.LazyPath.cache_root);
+        web.addArg("--prefix");
+        web.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+        // A ztk checkout in place of the pinned ztk, to test a change of
+        // ztk with this app.
+        if (b.option([]const u8, "symbology-ztk", "A ztk checkout for symbology-web, in place of the pinned ztk")) |dir|
+            web.addArg(b.fmt("--fork={s}", .{dir}));
+        web.has_side_effects = true;
+        b.step("symbology-web", "Build the symbology view for a browser into zig-out/symbology-web").dependOn(&web.step);
     }
 
     const test_step = b.step("test", "Run unit tests");
@@ -1103,6 +1214,22 @@ pub fn build(b: *std.Build) void {
     // The CLI's own tests. Only the executable references tools/*.zig, and an
     // executable does not collect tests, so this step runs them.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bake_mod })).step);
+    // A wrong command line ends with the status 2, so that a script sees
+    // it, and help ends with 0.
+    for ([_]struct { []const []const u8, u8, []const u8 }{
+        .{ &.{"nosuch"}, 2, "error: unknown command" },
+        .{ &.{"bake"}, 2, "error: missing" },
+        .{ &.{ "bake", "x.000", "-j" }, 2, "error: missing value for -j" },
+        .{ &.{"png"}, 2, "usage: tile57 png" },
+        .{ &.{"help"}, 0, "usage:" },
+        .{ &.{}, 0, "usage:" },
+    }) |c| {
+        const run = b.addRunArtifact(bake);
+        run.addArgs(c[0]);
+        run.expectExitCode(c[1]);
+        run.expectStdErrMatch(c[2]);
+        test_step.dependOn(&run.step);
+    }
     // The sprite module (SDF glyph atlas lives here): needs the C glue
     // (stb_truetype/nanosvg) + libc + render.
     const sprite_test = addPkgTest(b, test_step, "src/sprite/sprite.zig", target, optimize, &.{
@@ -1122,6 +1249,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "numcast", .module = numcast_mod },
     });
     s57_test.link_libc = true;
+    s57_test.addAnonymousImport("s57codes_json", .{ .root_source_file = b.path("vendor/s101/s57codes.json") });
     const s101_test = addPkgTest(b, test_step, "src/s101/s101.zig", target, optimize, &.{
         .{ .name = "s57", .module = s57_mod },
     });
@@ -1155,6 +1283,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "jsonlimit", .module = jsonlimit_mod },
     });
     _ = addPkgTest(b, test_step, "src/jsonlimit.zig", target, optimize, &.{});
+    // The view of `tile57 png` with no --view: a file of tools/ with tests.
+    _ = addPkgTest(b, test_step, "tools/fitview.zig", target, optimize, &.{});
     _ = addPkgTest(b, test_step, "src/errors.zig", target, optimize, &.{});
     // Charts read straight out of a .zip, and the aux files that travel with
     // them: pure over std, so each tests alone.
@@ -1229,6 +1359,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         abi_mod.addImport("c", abi_c.createModule());
+        abi_mod.addImport("s101", s101_mod); // its made-up test charts
         abi_mod.addAnonymousImport("font_ttf", .{ .root_source_file = b.path("vendor/fonts/NotoSans-Regular.ttf") });
         abi_mod.addAnonymousImport("template_json", .{ .root_source_file = b.path("bindings/js/assets/template.json") });
         abi_mod.addAnonymousImport("colortables_json", .{ .root_source_file = b.path("bindings/js/assets/colortables.json") });
@@ -1247,7 +1378,8 @@ pub fn build(b: *std.Build) void {
         api_mod.addImport("zipsrc", zipsrc_mod);
         api_mod.addImport("auxfiles", auxfiles_mod);
         // LLD: the linker of Zig does not take the .sframe of a host crt1.o.
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api_mod, .use_llvm = true, .use_lld = true })).step);
+        // LLD cannot link Mach-O, so macOS keeps the default linker.
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api_mod, .use_llvm = true, .use_lld = if (target.result.os.tag == .macos) null else true })).step);
     }
     const bundle_test_step = b.step("bundle-test", "Run the bundle / per-cell composite tests");
     bundle_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bundle_test_mod })).step);
@@ -1274,10 +1406,33 @@ pub fn build(b: *std.Build) void {
         .{ .name = "portray", .module = portray_mod },
         .{ .name = "s57", .module = s57_mod },
     });
+    // The display items of an instruction stream.
+    _ = addPkgTest(b, test_step, "src/portray/portray_items_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+    });
+    // The portrayal of a described chart: writer, reader, adapter, and rules.
+    _ = addPkgTest(b, test_step, "src/portray/portray_feature_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+    });
+    // The safety contour on depth area edges, from the rules and for the tiles.
+    const portray_edge = addPkgTest(b, test_step, "src/portray/portray_edge_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+    });
+    portray_edge.addAnonymousImport("sample_chart", .{ .root_source_file = b.path("bindings/go/testdata/US5MD1MC.000") });
     // The Lua boundary: the rules path as data and the bridge accessor checks.
     _ = addPkgTest(b, test_step, "src/portray/portray_bridge_test.zig", target, optimize, &.{
         .{ .name = "portray", .module = portray_mod },
         .{ .name = "s57", .module = s57_mod },
+    });
+    // The rule trace: the record types alone, then the trace of real rules
+    // over the sample chart (read from the build root).
+    _ = addPkgTest(b, test_step, "src/portray/trace.zig", target, optimize, &.{});
+    _ = addPkgTest(b, test_step, "src/portray/trace_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+        .{ .name = "s101", .module = s101_mod },
     });
     // Golden-image test for the pixel path (Gate 2): real Lua rules -> engine ->
     // PixelSurface -> PNG, sha-asserted. libc for the same reason as above.
@@ -1310,6 +1465,32 @@ pub fn build(b: *std.Build) void {
         .{ .name = "render", .module = render_mod },
         .{ .name = "tiles", .module = tiles_mod },
     });
+    // The dangers of a baked tile against the rules, for each setting.
+    const danger_view = addPkgTest(b, test_step, "src/render/danger_view_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+        .{ .name = "scene", .module = scene_mod },
+        .{ .name = "render", .module = render_mod },
+        .{ .name = "tiles", .module = tiles_mod },
+    });
+    danger_view.addAnonymousImport("sample_chart", .{ .root_source_file = b.path("bindings/go/testdata/US5MD1MC.000") });
+    // The shades of the depth areas of a baked tile against the rules, for each contour.
+    _ = addPkgTest(b, test_step, "src/render/depth_shade_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+        .{ .name = "scene", .module = scene_mod },
+        .{ .name = "render", .module = render_mod },
+        .{ .name = "tiles", .module = tiles_mod },
+    });
+    // Each mark of a baked tile against the rules, for settings near the depths of the chart.
+    const tile_marks = addPkgTest(b, test_step, "src/render/tile_marks_test.zig", target, optimize, &.{
+        .{ .name = "portray", .module = portray_mod },
+        .{ .name = "s57", .module = s57_mod },
+        .{ .name = "scene", .module = scene_mod },
+        .{ .name = "render", .module = render_mod },
+        .{ .name = "tiles", .module = tiles_mod },
+    });
+    tile_marks.addAnonymousImport("sample_chart", .{ .root_source_file = b.path("bindings/go/testdata/US5MD1MC.000") });
     // bindings/ shared settings parser (used by the wasm engine + parity oracle).
     _ = addPkgTest(b, test_step, "bindings/shared/settings.zig", target, optimize, &.{
         .{ .name = "style", .module = style_mod },

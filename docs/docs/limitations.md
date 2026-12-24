@@ -5,6 +5,26 @@
 
 tile57 runs the S-101 Portrayal Catalogue of the IHO. On the test charts (`US4MD81M.000`, and `US5MD1MC.000` with its updates), each feature portrays with no rule error. This includes depth areas and contours, soundings, coastline and land, buoys and beacons, lights with sector legs and arcs, dangers (obstructions, wrecks, and rocks), data quality zones, restricted areas, anchorage areas, and text labels.
 
+## Faults that could hide a danger
+
+A comparison with the reference plots of IHO S-64 on 2026-12-22 found two faults. Both are fixed on the main branch, and no release has the fixes yet.
+
+- **Shallow water could show the color of deep water.** An area with a hole could lose the hole where a tile border cuts it. The fill of the deep area then covered the shallow area, and the wrong color ended in a straight line.
+- **A danger could be missing.** A chart library and the chart handle of the API chose the isolated dangers one time, for a safety contour of 30 m. With another contour, dangers could be missing in the display categories Base and Standard.
+
+**Bake your charts again.** A chart library of an older tile57 keeps the wrong fills, and it has the dangers for a safety contour of 30 m only. Each danger in it that is not known to be deeper than the safety contour of the mariner shows in the category Base, with the symbol for 30 m ([Dangers](tile-schema.md#dangers)).
+
+In each output, ground with no depth area has the color for no data (`NODTA`). In the MapLibre style, that color is the background layer. This is fixed on the main branch, and no release has the fix yet. A style from release 0.4.0 or earlier has the color of deep water there: do not read that color as a depth, and make the style again with a build of main.
+
+[The conformance results](https://beetlebug.org/tile57/conformance/) list the other faults that the tests found.
+
+## Where tile57 differs from the rules on purpose
+
+- **A danger over water of unknown depth keeps the isolated danger symbol.** Water of unknown depth is an unsurveyed area (`UNSARE`), or a depth area with no shoal depth (`DEPARE` with no `DRVAL1`). S-52 PresLib 13.2.19 and S-101 DCEG 30.4 count it as unsafe water. The danger then has only its own symbol, outside the category Base. tile57 counts the depth as not known, and the danger is an isolated danger (`ISODGR01`) in the category Base for each safety contour that is not shoaler than the danger. The reason: a known danger must not leave the standard display. One case follows S-52 and the plots of S-64 5.1: a danger with a known depth (`VALSOU`) that lies partly in an unsurveyed area. The water with a survey decides there. When that water is unsafe, the danger has its own symbol in the category Other, or the symbol of an isolated danger when the dangers in shallow water are on.
+- **The labels are readable by default.** The S-101 rules put `by` or `bn` before the name of a buoy or a beacon, and write the seabed as an abbreviation (`S`). tile57 shows the name alone and the seabed in words (`sand`). The setting `official_text` (`--official-text`) shows the text of the rules.
+
+## The scope of this page
+
 A run with no rule error is not a full S-52 display. This page lists the parts that are not complete. The list comes from the code of the engine.
 
 ## Native S-101 charts
@@ -17,26 +37,36 @@ One part of native S-101 is not complete:
 
 - **Associations between features.** The reader parses the `FASC` and `INAS` records. The query report does not resolve the StructureEquipment relation (for example, a light that its beacon supports), so it does not group related features. The test charts have no portrayal that uses this relation.
 
+## Updates
+
+A chart that its producer cancels keeps its last features. The report of the open and the line `CHART CANCELLED` say that it is withdrawn. The compositor leaves such a chart out, with each copy of it that is not newer. A view of the chart by itself has a band with "CANCELLED CHART" and stripes over the chart, and no setting hides them. The tiles have the stripes and not the band: a host that draws from tiles, or with the surface or GPU calls, reads `cancelled` in the report and shows its own message. An archive from an earlier version of tile57 can have no mark of the cancellation, so bake the chart again. An update states its edition, so an update of an older edition in the folder does not apply. A cancellation has the edition 0 in place of the edition that it ends, so its date decides: one that is older than the chart does not cancel it.
+
+A file that is cut between two records opens with the records that it has. The report gives the count of the records that are missing.
+
 ## The conversion from S-57 to S-101
 
 The portrayal rules are S-101 rules. An S-57 chart goes through a converter (`src/s101/adapter.zig`) before the rules run. A native S-101 chart does not. S-57 has no exact S-101 equivalent. The converter follows the conversion guidance of IHO S-65, and its result is best effort:
 
 - **S-101 content with no S-57 source stays absent.** The converter adds no S-101 attribute or feature that S-57 does not have. A rule that tests such an attribute takes its fallback branch.
 - **A national name has no language.** S-57 stores one `NOBJNM` for each feature. It records only the lexical level of the text (S-57 Part 3, clause 2.4), which is a set of characters and not a language. The converter writes it as a second `featureName` with the ISO 639-2 code `und` (undetermined). The language setting of the mariner then gets this name for any code. S-101 permits several `featureName` entries in different languages. An S-57 source gives at most one.
-- **An object with no S-101 class falls back or goes out.** An S-57 object class with no S-101 equivalent portrays as the S-52 question mark (`QUESMRK1`). When the S-65 guidance says that S-101 does not keep the object, the converter drops it. An example is a recommended track with area geometry.
+- **An object with no S-101 class falls back or goes out.** Seven S-57 object classes with no S-101 equivalent have the symbol that S-52 gives them: `ICNARE`, `T_HMON`, `T_NHMN`, `T_TIMS`, `TS_PNH`, `TS_PRH`, and `TS_TIS`. Each other one has the S-52 question mark (`QUESMRK1`), on its point, its line, or its edge. When the S-65 guidance says that S-101 does not keep the object, the converter drops it. An example is a recommended track with area geometry.
 
 ## Gaps of the portrayal
 
 - **Some keys of the portrayal instructions have no effect.** The translator of the instructions (`src/s101/instructions.zig`) reads the keys that the catalogue uses: point, line, and text instructions, color fills, area fills, viewing groups, and the constructions `AugmentedRay`, `ArcByRadius`, and `AugmentedPoint`. The light sector legs and arcs use these constructions. The translator skips these keys:
   - `AugmentedPath`: the figures of a group draw one by one, not as one path.
   - `AlertReference`: alert metadata of an ECDIS, with no visual effect.
-  - `DisplayPlane`, `Hover`, `LinePlacement`, and `TextVerticalOffset`.
-  - The standalone forms of `ScaleMinimum`, `ScaleMaximum`, and `Dash`.
+  - `Hover`, `LinePlacement`, and `TextVerticalOffset`.
+  - The standalone forms of `ScaleMinimum`, `ScaleMaximum`, and `Dash`. The translator reads only a `ScaleMinimum` with no limit, which the rules give to a danger in safe water.
 - **The bake has no full-length sector lines.** Sector legs draw at their fixed S-52 display length. The engine does not write the variant of the mariner that draws each leg to the nominal range of the light. The setting `show_full_sector_lines` has no data to act on.
+- **A sector figure has its size at whole zooms only.** The rings, arcs, and short legs of a light are lines in the tiles, and a tile has them at the size for its own zoom. A map stretches the tile between two zooms, so a ring of 26 mm grows up to 52 mm just before the next zoom. The renderers of tile57 show a tile at 256 px, and a figure has half its size there at a whole zoom.
 - **A sector figure can stop at the edge of a tile outside its chart.** The compositor keeps the sector legs and arcs of a light whole across the borders of ownership. They are decorations of fixed size at the light, and the face clip does not cut them. In a tile where the chart of the light owns no ground, the compositor does not read that chart. A figure near the edge of the ground of its chart (about one tile) can stop at the edge of that tile. A leg with a length on the ground can reach further.
+- **Some branches of the rules never run.** tile57 runs the rules of the release 2.1.0 with no change, so these faults of the release show:
+  - A cable area for telephone or telegraph cables has the symbol of each other cable area. The rule compares the list of the categories with one number.
+  - The text of a directional light has no "Dir", and the text of a fog detector light has no "Fog Det Lt". The Feature Catalogue has no value for a directional light in the category of light, and the rule of the fog detector light gives a number where the text rule reads a list.
 - **Some rules accept only one primitive.** An S-101 rule can handle one primitive only. For example, the rule of RecommendedTrack accepts a curve only. A chart that encodes such a feature with another primitive, such as an area, causes an error in the rule, and the feature does not draw.
-- **The ring of a low-accuracy sounding ignores the spatial QUAPOS.** The rule SNDFRM04 draws the ring from the quality attributes of the sounding (QUASOU and STATUS). The engine does not read the quality of position of the geometry (QUAPOS) for this ring. A sounding that has only the spatial QUAPOS gets no ring. The dash of a line with an approximate position uses the spatial QUAPOS.
-- **No arrow for the direction of buoyage of M_NSYS.** The engine draws the border between the IALA-A and IALA-B systems (the line styles MARSYS51 and NAVARE51). It does not draw the arrow of DIRBOY01, DIRBOYA1, or DIRBOYB1 from ORIENT (CentreOnArea).
+- **The ring of a low-accuracy sounding ignores the spatial QUAPOS.** The rule SNDFRM04 draws the ring from the quality attributes of the sounding (QUASOU and STATUS) and from the quality of position of the geometry (QUAPOS). For a feature of the class SOUNDG, the engine does not read the QUAPOS. A sounding that has only the spatial QUAPOS gets no ring. The depth of a wreck, a rock, or an obstruction gets the ring. The dash of a line with an approximate position uses the spatial QUAPOS.
+- **An M_NSYS with no ORIENT does not show.** S-101 draws only a local direction of buoyage, which is an M_NSYS area with ORIENT. The limit between the IALA-A and IALA-B systems (the line style MARSYS51 of S-52) shows only with `show_meta_bounds`.
 
 ## Gaps of the display and the style
 

@@ -12,10 +12,10 @@ Zig build.
 - The static library built once from the repo root:
 
   ```sh
-  zig build            # produces zig-out/lib/libtile57.a
+  zig build            # produces zig-out/lib/libtile57.a (tile57.lib on Windows)
   ```
 
-  The cgo directives in `tile57.go` link `../../zig-out/lib/libtile57.a` and include
+  The cgo directives in `tile57.go` link the library and include
   `../../include` relative to this package, so the library must exist before you
   `go build`/`go test` here.
 
@@ -52,6 +52,9 @@ scamin := chart.Scamin() // []uint32, ascending
 // Raw S-57 reading is handle-free (cell inventory, feature extraction).
 charts, _ := tile57.Charts("/enc/ENC_ROOT")
 water, _ := tile57.Features("/enc/ENC_ROOT/US5MD1MC/US5MD1MC.000", "DEPARE", "DRGARE")
+
+// Is each update in the charts? Source.Report says it for a baked archive.
+report, _ := tile57.SourceReports("/enc/ENC_ROOT")
 ```
 
 ## Surface
@@ -59,7 +62,7 @@ water, _ := tile57.Features("/enc/ENC_ROOT/US5MD1MC/US5MD1MC.000", "DEPARE", "DR
 - **Charts (a baked archive: metadata + query)** — `Open` (path, mmap'd),
   `OpenBytes`; `Source.Info`, `Meta`, `Scamin`, `Coverage`, `Close`.
 - **S-57 source readers (handle-free)** — `Charts` (per-chart metadata of a .000 or
-  ENC_ROOT), `Features` / `FeaturesBytes` (GeoJSON extraction), `CatalogEntries`
+  ENC_ROOT), `Features` / `FeaturesReport` / `FeaturesBytes` (GeoJSON extraction), `CatalogEntries`
   (CATALOG.031 decode).
 - **Bake** — `BakeChart` (one chart → PMTiles bytes), `BakeTree` (an ENC_ROOT → per-chart
   archives), `BakeAssets` (portrayal assets in memory).

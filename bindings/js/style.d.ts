@@ -41,6 +41,7 @@ export interface MarinerSettings {
   show_meta_bounds: boolean;
   /** ISODGR01 isolated dangers in shallow water. */
   show_isolated_dangers_shallow: boolean;
+  shallow_pattern: boolean;
   /** S-52 §8.6.1 area boundary style. */
   boundary_style: BoundaryStyle;
   /** Simplified vs paper-chart point symbols. */
@@ -53,11 +54,13 @@ export interface MarinerSettings {
   show_light_descriptions: boolean;
   /** Show other text groups. */
   text_other: boolean;
+  /** Labels in the form of the S-101 rules ("by Six", "S") in place of "Six" and "sand". */
+  official_text: boolean;
   /** Apply date-dependent display (S-52 §10.4.1.1). */
   date_dependent: boolean;
   /** Highlight (CHDATD01) date-dependent features. */
   highlight_date_dependent: boolean;
-  /** Pinned viewing date "YYYYMMDD" ("" = today). */
+  /** Viewing date "YYYYMMDD" or "today" ("" = none: no object is hidden by its dates). */
   date_view: string;
 }
 
@@ -65,7 +68,7 @@ export interface MarinerSettings {
 export const DEFAULT_SETTINGS: Readonly<MarinerSettings>;
 
 export interface GenerateOptions {
-  /** Epoch seconds for "today" when no `date_view` is pinned. Default: now. */
+  /** Epoch seconds for a `date_view` of "today". Default: now. */
   nowUnix?: number;
   /** Return the raw JSON string instead of a parsed object. Default: false. */
   asString?: boolean;

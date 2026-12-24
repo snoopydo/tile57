@@ -34,9 +34,11 @@ command {tile57 style} {
     description {
         The colors come from the catalogue, or from `--colortables`. The line styles come from the catalogue. With no CATALOG, the command uses the catalogue in the program.
 
-        The style has the symbol and pattern layers only with `--sprite`, and the text layers only with `--glyphs`.
+        The style has the symbol and pattern layers only with `--sprite`, and the text layers only with `--glyphs`. The sprite of the style has two sheets: the symbols at the `--sprite` URL, and the area fill patterns as the sheet `pat` at that URL with `-pat` added. `tile57 sprite-mln` writes both sheets.
 
-        The mariner flags are the flags of `tile57 render`: `--palette`, `--safety`, `--safety-depth`, `--shallow`, `--deep`, `--two-shades`, `--feet`, `--language`, `--no-names`, `--no-light-text`, `--no-other-text`, `--no-other`, `--soundings`, `--no-soundings`, `--plain`, `--simplified`, and `--full-sectors`. With one or more of them, the style shows the display of those settings, and the other settings take their defaults. With none, the style is the template, and a client sets the display. `--palette` is the same as `--scheme`.
+        The background layer has the color for no data (`NODTA`), so ground with no depth area and no land shows gray.
+
+        The mariner flags are the flags of `tile57 render`: `--palette`, `--safety`, `--safety-depth`, `--shallow`, `--deep`, `--two-shades`, `--shallow-pattern`, `--feet`, `--language`, `--no-names`, `--no-light-text`, `--no-other-text`, `--no-other`, `--soundings`, `--no-soundings`, `--plain`, `--simplified`, `--shallow-dangers`, `--full-sectors`, and `--official-text`. With one or more of them, the style shows the display of those settings, and the other settings take their defaults. With none, the style is the template, and a client sets the display. `--palette` is the same as `--scheme`.
     }
     argument CATALOG { summary {A folder of an S-101 Portrayal Catalogue.} }
     option -o {
@@ -96,6 +98,7 @@ command {tile57 style} {
         summary {The deep contour.}
     }
     option --two-shades { summary {Fills the water with two shades in place of four.} }
+    option --shallow-pattern { summary {Draws the pattern `DIAMOND1` on water that is not deeper than the safety contour.} }
     option --feet { summary {Shows depths in feet.} }
     option --language {
         synopsis {--language CODE}
@@ -104,11 +107,14 @@ command {tile57 style} {
     option --no-names { summary {Hides the names.} }
     option --no-light-text { summary {Hides the descriptions of lights.} }
     option --no-other-text { summary {Hides the other text.} }
+    option --official-text { summary {Writes the labels as the S-101 rules do: `by` or `bn` before the name of an aid, and the seabed as an abbreviation.} }
     option --no-other { summary {Hides the display category Other.} }
     option --soundings { summary {Shows the soundings.} }
     option --no-soundings { summary {Hides the soundings.} }
     option --plain { summary {Draws plain boundaries in place of symbolized boundaries.} }
     option --simplified { summary {Draws simplified point symbols in place of paper chart symbols.} }
+    option --shallow-dangers { summary {Shows the isolated dangers in unsafe water. This is the default.} }
+    option --no-shallow-dangers { summary {Hides the marks of the isolated dangers in unsafe water.} }
     option --full-sectors { summary {Asks for light sector lines at full length.} }
     example {tile57 style --scheme night -o style.json} {
         wrote style.json (night,
@@ -161,9 +167,13 @@ command {tile57 pattern} {
 command {tile57 sprite-mln} {
     group cli:Assets and style
     synopsis {tile57 sprite-mln ?CATALOG? -o DIR ?--css NAME?}
-    summary {Writes the MapLibre sprite sheet: each symbol in one PNG, with its JSON index, at 1x and 2x.}
+    summary {Writes the two MapLibre sprite sheets: the symbols and the area fill patterns, each in one PNG with its JSON index, at 1x and 2x.}
     description {
         The command writes `sprite-mln.json`, `sprite-mln.png`, `sprite-mln@2x.json`, and `sprite-mln@2x.png`. The center of each cell of the atlas is the pivot of its symbol.
+
+        It also writes the pattern sheet: `sprite-mln-pat.json`, `sprite-mln-pat.png`, and their `@2x` copies. Each cell is a seamless tile of one area fill.
+
+        Each image has the bare S-101 ID as its name. A style from `tile57 style --sprite URL` names the two sheets in its sprite array: the symbols as the default sheet at URL, and the patterns as the sheet `pat` at URL`-pat`. A layer asks for a pattern as `pat:ID`.
     }
     argument CATALOG { summary {A folder of an S-101 Portrayal Catalogue.} }
     option -o {
@@ -177,7 +187,7 @@ command {tile57 sprite-mln} {
     example {tile57 sprite-mln -o mln} {
         sprite-mln.json
     }
-    see {{tile57 sprite} {tile57 style} tile57_bake_sprite_mln}
+    see {{tile57 sprite} {tile57 style} tile57_bake_sprite_mln tile57_bake_sprite_patterns}
 }
 
 command {tile57 emit-glyphs} {

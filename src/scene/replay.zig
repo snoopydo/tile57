@@ -19,9 +19,10 @@ const SYMBOL_SCALE: f64 = sndfrm.SYMBOL_SCALE;
 // replayed onto any Surface — the substrate for rendering PMTiles bundles to
 // pixels with no source cells. LOSSY by design: the bake-time portrayal
 // context is frozen (SafetyContour/Depth 30); the live-swappable props the
-// tile path bakes (danger_depth/sym_deep, sym_s/sym_g depth + quality-ring
-// prefixes) are re-expanded here, so the mariner's danger swap, sounding
-// bold/faint split, and display unit still evaluate LIVE.
+// tile path bakes (the results of the danger rules, danger_depth/sym_deep,
+// sym_s/sym_g depth + quality-ring prefixes) are re-expanded here, so the
+// mariner's dangers, sounding bold/faint split, and display unit still
+// evaluate LIVE.
 
 fn propOf(props: []const mvt.Prop, key: []const u8) ?mvt.Value {
     for (props) |p| if (std.mem.eql(u8, p.key, key)) return p.value;
@@ -69,6 +70,7 @@ fn metaFromProps(props: []const mvt.Prop) rs.FeatureMeta {
         .display_plane = propInt(props, "display_plane", 0),
         .display_category = propInt(props, "display_category", 1),
         .vg = propInt(props, "vg", 0),
+        .vg2 = propInt(props, "vg2", 0),
         .scamin = if (propOf(props, "scamin")) |_| propInt(props, "scamin", 0) else null,
         .class = propStr(props, "class"),
         .s57_json = propStr(props, "s57"), // cursor-pick attribute blob (baked)
@@ -78,27 +80,67 @@ fn metaFromProps(props: []const mvt.Prop) rs.FeatureMeta {
         .pts = propInt(props, "pts", 2),
         .sect = propInt(props, "sect", 2),
         .masked = propInt(props, "masked", 0) != 0,
+        .cancelled = propInt(props, "cancelled", 0) != 0,
         .date_start = propStr(props, "date_start"),
         .date_end = propStr(props, "date_end"),
+        .zone = if (propOf(props, "zone_lo") != null or propOf(props, "zone_hi") != null) .{
+            .lo = propF64(props, "zone_lo") orelse -std.math.inf(f64),
+            .hi = propF64(props, "zone_hi") orelse std.math.inf(f64),
+        } else null,
+        .safety = if (propF64(props, "safety_hi")) |hi| .{
+            .lo = propF64(props, "safety_lo") orelse -std.math.inf(f64),
+            .hi = hi,
+            .valdco = propF64(props, "valdco"),
+        } else null,
+        .danger = dangerFromProps(props),
+    };
+}
+
+/// The data of a danger, or null for each other feature. A tile that is older
+/// than tile57/4 has no `danger`: its label and its callouts keep the gates of the
+/// tile, and each other mark is of an unknown result.
+fn dangerFromProps(props: []const mvt.Prop) ?rs.Danger {
+    if (propOf(props, "danger") == null) {
+        if (!rs.Danger.isClass(propStr(props, "class")) or propOf(props, "text") != null) return null;
+        for ([_][]const u8{ "INFORM01", "CHDATD01" }) |callout| if (std.mem.eql(u8, propStr(props, "symbol_name"), callout)) return null;
+        return .{ .kind = .unknown, .depth = propF64(props, "danger_depth") orelse propF64(props, "depth") orelse -std.math.inf(f64) };
+    }
+    return .{
+        // A number that this version does not have reads as a mark that always shows.
+        .kind = std.enums.fromInt(rs.Danger.Kind, std.math.clamp(propInt(props, "danger", 0), 0, 254)) orelse .fixed,
+        .depth = propF64(props, "danger_lo") orelse -std.math.inf(f64),
+        .water = propF64(props, "danger_hi") orelse std.math.inf(f64),
+        .deep = if (propOf(props, "danger_deep") != null) propInt(props, "danger_deep", 0) != 0 else null,
     };
 }
 
 /// Replay one decoded tile's layers as Surface calls (between the caller's
 /// begin/endScene). Layer names route exactly as TileSurface emitted them.
-/// The `text_<lang>` properties a tile holds for one label. The key after
-/// `text_` is the language code the scene baked it under.
+/// The `text_<lang>` properties a tile holds for one label, each with its
+/// `text_official_<lang>`. The key after `text_` is the language code the scene
+/// baked it under.
 fn nationalTexts(a: Allocator, props: []const mvt.Prop) ![]const rs.NationalText {
     var out = std.ArrayList(rs.NationalText).empty;
     for (props) |p| {
         if (!std.mem.startsWith(u8, p.key, "text_")) continue;
         const lang = p.key["text_".len..];
         if (lang.len == 0 or std.mem.eql(u8, lang, "ft")) continue; // the depth twin
+        if (std.mem.startsWith(u8, lang, "official")) continue; // the twin of a text
         switch (p.value) {
-            .string => |v| try out.append(a, .{ .lang = lang, .text = v }),
+            .string => |v| try out.append(a, .{ .lang = lang, .text = v, .official = official: {
+                const key = try std.fmt.allocPrint(a, "text_official_{s}", .{lang});
+                break :official propStr(props, key);
+            } }),
             else => {},
         }
     }
     return out.items;
+}
+
+/// The depth range of an area, or null for an area that is not a depth area.
+fn depthRange(props: []const mvt.Prop) ?rs.DepthRange {
+    const d1 = propF64(props, "drval1") orelse return null;
+    return .{ .d1 = @floatCast(d1), .d2 = @floatCast(propF64(props, "drval2") orelse d1) };
 }
 
 pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLayer) !void {
@@ -133,6 +175,7 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
     for (layers) |layer| {
         const is_areas = std.mem.startsWith(u8, layer.name, "areas");
         const is_patterns = std.mem.startsWith(u8, layer.name, "area_patterns");
+        const is_safety = std.mem.eql(u8, layer.name, "safety_contour");
         const is_lines = std.mem.startsWith(u8, layer.name, "lines");
         const is_points = std.mem.startsWith(u8, layer.name, "point_symbols");
         const is_soundings = std.mem.eql(u8, layer.name, "soundings");
@@ -143,6 +186,8 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
         if (is_pick and !surf.wantsPickArea()) continue;
         for (layer.features) |f| {
             const meta = metaFromProps(f.properties);
+            const range = if (is_areas and !is_patterns) depthRange(f.properties) else null;
+            try surf.shallowPattern(&meta, range, f.parts);
             try surf.beginFeature(&meta);
             defer surf.endFeature() catch {};
             if (is_pick) {
@@ -150,9 +195,13 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
             } else if (is_patterns) {
                 try surf.fillPattern(propStr(f.properties, "pattern_name"), f.parts);
             } else if (is_areas) {
-                const d1 = propF64(f.properties, "drval1");
-                const dr: ?rs.DepthRange = if (d1) |v| .{ .d1 = @floatCast(v), .d2 = @floatCast(propF64(f.properties, "drval2") orelse v) } else null;
-                try surf.fillArea(propStr(f.properties, "color_token"), f.parts, dr);
+                try surf.fillArea(propStr(f.properties, "color_token"), f.parts, range);
+            } else if (is_safety) {
+                // Without its range a line has no test, and a false safety
+                // contour is worse than none.
+                if (meta.safety == null) continue;
+                const dash = rs.Dash.named(propStr(f.properties, "dash"));
+                try surf.strokeLine(propStr(f.properties, "color_token"), propF64(f.properties, "width_px") orelse 1, dash, f.parts, null);
             } else if (is_lines) {
                 // Complex (symbolised) linestyle: the bake stored the clipped run
                 // un-tessellated (tagged ls_style). Re-walk the period at the render
@@ -175,7 +224,7 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
                     try surf.strokeLine(propStr(f.properties, "color_token"), propF64(f.properties, "width_px") orelse 1, .dashed, f.parts, null);
                     continue;
                 }
-                const dash: rs.Dash = if (std.mem.eql(u8, propStr(f.properties, "dash"), "solid")) .solid else .dashed;
+                const dash = rs.Dash.named(propStr(f.properties, "dash"));
                 try surf.strokeLine(propStr(f.properties, "color_token"), propF64(f.properties, "width_px") orelse 1, dash, f.parts, propF64(f.properties, "valdco"));
             } else if (is_points) {
                 if (f.parts.len == 0 or f.parts[0].len == 0) continue;
@@ -241,6 +290,7 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
                     // surface reading a bundle sees the same set the scene
                     // hands one reading a chart.
                     .national = try nationalTexts(a, f.properties),
+                    .official = propStr(f.properties, "text_official"),
                 };
                 // A dredged area's depth was baked as its raw metres beside the
                 // metric string, so the surface writes it in the mariner's unit.
@@ -258,6 +308,24 @@ pub fn replayTile(a: Allocator, surf: rs.Surface, layers: []const mvt.DecodedLay
             }
         }
     }
+}
+
+test "nationalTexts pairs each language with its official text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try nationalTexts(arena.allocator(), &.{
+        .{ .key = "text", .value = .{ .string = "Six" } },
+        .{ .key = "text_official", .value = .{ .string = "by Six" } },
+        .{ .key = "text_und", .value = .{ .string = "Sechs" } },
+        .{ .key = "text_official_und", .value = .{ .string = "by Sechs" } },
+        .{ .key = "text_ft", .value = .{ .string = "12 ft" } },
+        .{ .key = "text_fra", .value = .{ .string = "Six F" } },
+    });
+    try std.testing.expectEqual(2, got.len);
+    try std.testing.expectEqualStrings("Sechs", got[0].text);
+    try std.testing.expectEqualStrings("by Sechs", got[0].official);
+    try std.testing.expectEqualStrings("fra", got[1].lang);
+    try std.testing.expectEqualStrings("", got[1].official);
 }
 
 test "a NaN, infinite, or huge tile property does not reach an integer" {
@@ -281,4 +349,23 @@ test "a NaN, infinite, or huge tile property does not reach an integer" {
         try std.testing.expectEqual(c.int, propInt(&props, "k", -1));
         try std.testing.expectEqual(c.num, propF64(&props, "k"));
     }
+}
+
+test "the result of the danger rules reads back from a tile, and an older tile has none" {
+    const t = std.testing;
+    const wreck = mvt.Prop{ .key = "class", .value = .{ .string = "WRECKS" } };
+    const d = dangerFromProps(&.{ wreck, .{ .key = "danger", .value = .{ .int = 2 } }, .{ .key = "danger_lo", .value = .{ .double = 3.5 } }, .{ .key = "danger_hi", .value = .{ .double = 10 } }, .{ .key = "danger_deep", .value = .{ .int = 1 } } }).?;
+    try t.expectEqual(rs.Danger{ .kind = .isolated, .depth = 3.5, .water = 10, .deep = true }, d);
+    // An unknown depth of the water has no field, and is safe for each contour.
+    const open_water = dangerFromProps(&.{ wreck, .{ .key = "danger", .value = .{ .int = 2 } }, .{ .key = "danger_lo", .value = .{ .double = 3.5 } } }).?;
+    try t.expect(open_water.shows(1000, 0, false));
+    // A number of a later version always shows.
+    try t.expect(dangerFromProps(&.{ wreck, .{ .key = "danger", .value = .{ .int = 9 } } }).?.shows(0, 0, false));
+
+    const old = dangerFromProps(&.{ wreck, .{ .key = "danger_depth", .value = .{ .double = 12 } } }).?;
+    try t.expect(old.mustShow(12) and !old.mustShow(11));
+    try t.expect(dangerFromProps(&.{wreck}).?.mustShow(-10));
+    try t.expectEqual(@as(?rs.Danger, null), dangerFromProps(&.{ wreck, .{ .key = "text", .value = .{ .string = "a" } } }));
+    try t.expectEqual(@as(?rs.Danger, null), dangerFromProps(&.{ wreck, .{ .key = "symbol_name", .value = .{ .string = "INFORM01" } } }));
+    try t.expectEqual(@as(?rs.Danger, null), dangerFromProps(&.{.{ .key = "class", .value = .{ .string = "BOYLAT" } }}));
 }

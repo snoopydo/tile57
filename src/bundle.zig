@@ -238,9 +238,17 @@ pub fn readFills(io: std.Io, a: std.mem.Allocator, catalog_dir: []const u8) ![]s
 // AreaFills + palette CSS. Mirrors the old scripts/build_sprite.py, in Zig.
 pub fn spriteMlnBytes(io: std.Io, a: std.mem.Allocator, catalog_dir: []const u8, css_name: []const u8, soundings: []const []const u8, ratio: f64) !sprite.Atlas {
     const symbols = try readSymbols(io, a, catalog_dir);
+    const css = try readCss(io, a, catalog_dir, css_name);
+    return sprite.spriteMln(a, symbols, css, soundings, ratio);
+}
+
+// Build the pattern sheet of the MapLibre sprite (sprite-pat): the area fills,
+// named by bare ID, for the sheet "pat" of the style's sprite array.
+pub fn spritePatternsBytes(io: std.Io, a: std.mem.Allocator, catalog_dir: []const u8, css_name: []const u8, ratio: f64) !sprite.Atlas {
+    const symbols = try readSymbols(io, a, catalog_dir);
     const fills = try readFills(io, a, catalog_dir);
     const css = try readCss(io, a, catalog_dir, css_name);
-    return sprite.spriteMln(a, symbols, fills, css, soundings, ratio);
+    return sprite.spritePatterns(a, symbols, fills, css, ratio);
 }
 
 /// Render one comma-joined symbol run (sounding digit stack) to a
@@ -256,46 +264,45 @@ pub fn symbolRunImage(io: std.Io, a: std.mem.Allocator, catalog_dir: []const u8,
     return sprite.renderSymbolRun(a, symbols, css, run, ratio);
 }
 
-// Emit sprite-mln.{json,png} + identical @2x copies (MapLibre requests @2x on
+// Emit sprite-mln.{json,png} and its pattern sheet sprite-mln-pat.{json,png},
+// each + identical @2x copies (MapLibre requests @2x on
 // HiDPI; a missing @2x sheet fails the whole sprite load).
 pub fn emitSpriteMln(io: std.Io, a: std.mem.Allocator, catalog_dir: []const u8, css_name: []const u8, out_dir: []const u8, base: []const u8, soundings: []const []const u8) !sprite.Atlas {
     // The MapLibre style pipeline bakes the base (1x) sheet; @2x is a separate
     // (currently identical) copy the loader requires.
+    // The pattern sheet goes beside it as BASE-pat: the style names it so
+    // (maplibre.zig, the sheet "pat" of the sprite array).
     const atlas = try spriteMlnBytes(io, a, catalog_dir, css_name, soundings, 1.0);
-    for ([_][]const u8{ "", "@2x" }) |suffix| {
-        const jn = try std.fmt.allocPrint(a, "{s}{s}.json", .{ base, suffix });
-        const pn = try std.fmt.allocPrint(a, "{s}{s}.png", .{ base, suffix });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out_dir, jn }), .data = atlas.json });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out_dir, pn }), .data = atlas.png });
-    }
+    const pat = try spritePatternsBytes(io, a, catalog_dir, css_name, 1.0);
+    const sheets = [_]struct { base: []const u8, atlas: sprite.Atlas }{
+        .{ .base = base, .atlas = atlas },
+        .{ .base = try std.fmt.allocPrint(a, "{s}-pat", .{base}), .atlas = pat },
+    };
+    for (sheets) |sh| for ([_][]const u8{ "", "@2x" }) |suffix| {
+        const jn = try std.fmt.allocPrint(a, "{s}{s}.json", .{ sh.base, suffix });
+        const pn = try std.fmt.allocPrint(a, "{s}{s}.png", .{ sh.base, suffix });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out_dir, jn }), .data = sh.atlas.json });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out_dir, pn }), .data = sh.atlas.png });
+    };
     return atlas;
 }
 
-// Read + parse one cell (base .000 + sequential updates) from `dir`; null on
-// any failure. The parsed cell allocates from c_allocator (thread-safe, and
-// returns freed pages to the OS between cells — see chart.zig's gpa note).
+// Read + open one cell (base .000 + its updates) from `dir`; null when it does
+// not open, with a line on stderr: the partition then lacks its ground. The
+// cell allocates from c_allocator (thread-safe, and returns freed pages to the OS
+// between cells — see chart.zig's gpa note).
 fn readParseCell(io: std.Io, dir: std.Io.Dir, bpath: []const u8) ?engine.s57.Cell {
+    return openCell(io, dir, bpath) catch |e| {
+        std.debug.print("CHART LOST {s}: {s}\n", .{ bpath, @errorName(e) });
+        return null;
+    };
+}
+
+fn openCell(io: std.Io, dir: std.Io.Dir, bpath: []const u8) !engine.s57.Cell {
     const gpa = std.heap.c_allocator;
-    const base = dir.readFileAlloc(io, bpath, gpa, .unlimited) catch return null;
-    defer gpa.free(base);
-    if (base.len == 0) return null;
-    var ups = std.ArrayList([]const u8).empty;
-    defer {
-        for (ups.items) |ub| gpa.free(ub);
-        ups.deinit(gpa);
-    }
-    const stem = bpath[0 .. bpath.len - 4];
-    var u: u32 = 1;
-    while (u <= 999) : (u += 1) {
-        const upn = std.fmt.allocPrint(gpa, "{s}.{d:0>3}", .{ stem, u }) catch break;
-        defer gpa.free(upn);
-        const ub = dir.readFileAlloc(io, upn, gpa, .unlimited) catch break;
-        ups.append(gpa, ub) catch {
-            gpa.free(ub);
-            break;
-        };
-    }
-    return engine.s57.parseCellWithUpdates(gpa, base, ups.items) catch null;
+    var files = try engine.s101.source.read(io, gpa, dir, bpath, null);
+    defer files.deinit(gpa);
+    return (try engine.s101.source.open(gpa, files)).cell;
 }
 
 /// THE eager cell-coverage loader: walk an ENC_ROOT, parse each cell once (base +
@@ -516,6 +523,7 @@ fn emitFacesZoom(sw: *engine.pmtiles.StreamWriter, sa: std.mem.Allocator, faces:
                 }
                 if (parts.items.len == 0) continue;
                 const oriented = try engine.mvt.orientAreaRings(sa, parts.items);
+                if (oriented.len == 0) continue; // the tile is inside a hole
                 const gop = try tilemap.getOrPut(.{ .x = tx, .y = ty });
                 if (!gop.found_existing) gop.value_ptr.* = .{ .polys = .empty, .labels = .empty };
                 try gop.value_ptr.polys.append(sa, .{ .geom_type = .polygon, .parts = oriented, .properties = props });

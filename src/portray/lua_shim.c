@@ -26,9 +26,20 @@ extern void tgp_emit(size_t i, const char *instr, size_t len);
 extern size_t tgp_points_count(size_t i);
 extern void tgp_point(size_t i, size_t j, double *x, double *y, double *z);
 extern size_t tgp_colocated(size_t i, size_t *out, size_t max);
+extern unsigned int tgp_edge(size_t i, size_t *next, int *forward);
+extern size_t tgp_edge_features(unsigned int rcid, size_t *out, size_t max);
+extern int tgp_edge_quality(unsigned int rcid);
+extern int tgp_danger_settings(size_t i, double *contour, double *depth, int *shallow);
 extern size_t tgp_assoc_features(size_t i, const char *assoc, size_t assoc_len,
                                  const char *role, size_t role_len,
                                  size_t *out, size_t max);
+/* The rule trace (portray.zig). tgp_traced(i): -1 when the pass has no trace,
+ * else 1 when feature i is traced and 0 when it is not. tgp_trace: the one
+ * entry into the trace record, with a TG_TRACE_* kind. */
+extern int tgp_traced(size_t i);
+extern void tgp_trace(int kind, size_t i, const char *a, size_t a_len,
+                      const char *b, size_t b_len, int line);
+enum { TG_TRACE_BEGIN = 0, TG_TRACE_END = 1, TG_TRACE_CALL = 2, TG_TRACE_ERR = 3 };
 
 /* Catalogue accessors implemented in Zig (catalogue.zig). */
 extern size_t tgc_feature_count(void);
@@ -238,7 +249,22 @@ static int l_noop(lua_State *L) {
  * "Invalid primitive type ..." lines are one such standard rule guard. Diagnose a "?" with:
  *   TILE57_DEBUG=1 tile57 bake <cell.000> -o /tmp/x 2>&1 | grep '\[s101:'
  * Performance ('*_performance') and 'break' entries are always ignored. */
+/* True while a traced feature is in dispatch (tg_trace_begin .. tg_trace_end). */
+static _Thread_local int tg_trace_active = 0;
+
 static int l_debug_entry(lua_State *L) {
+    /* A rule error of a traced feature goes to the trace: the first-chance
+     * error, and the fallback note that main.lua gives for every error the
+     * rule pcall catches ("Error: ...  Default symbology ..."). */
+    if (tg_trace_active) {
+        const char *k = lua_tostring(L, 1);
+        size_t mlen = 0;
+        const char *msg = lua_tolstring(L, 2, &mlen);
+        if (k && msg &&
+            (strcmp(k, "first_chance_error") == 0 ||
+             (strcmp(k, "trace") == 0 && strncmp(msg, "Error: ", 7) == 0)))
+            tgp_trace(TG_TRACE_ERR, 0, msg, mlen, NULL, 0, 0);
+    }
     if (!tg_debug_enabled()) return 0;
     const char *kind = lua_tostring(L, 1);
     if (!kind) return 0;
@@ -965,20 +991,85 @@ static int lp_feature_points(lua_State *L) {
     }
     return 1;
 }
+/* The RCID of an edge spatial ID ("<rcid>#E"), or 0 for another spatial. */
+static unsigned int edge_rcid(const char *sid, size_t slen) {
+    unsigned long v = 0;
+    if (slen < 3 || slen > 12 || sid[slen - 2] != '#' || sid[slen - 1] != 'E') return 0;
+    for (size_t k = 0; k < slen - 2; k++) {
+        if (sid[k] < '0' || sid[k] > '9') return 0;
+        v = v * 10 + (unsigned long)(sid[k] - '0');
+    }
+    return v > UINT32_MAX ? 0 : (unsigned int)v;
+}
+/* _HostFeatureEdges(fid) -> array of {spatialID, forward} for the edges of a
+ * feature whose rule reads them one by one. Empty for each other feature. */
+static int lp_feature_edges(lua_State *L) {
+    size_t i = check_fid(L, 1);
+    lua_newtable(L);
+    size_t next = 0;
+    int forward = 1;
+    unsigned int rcid;
+    for (lua_Integer n = 1; (rcid = tgp_edge(i, &next, &forward)) != 0; n++) {
+        char id[24];
+        snprintf(id, sizeof id, "%u#E", rcid);
+        lua_newtable(L);
+        lua_pushstring(L, id);
+        lua_rawseti(L, -2, 1);
+        lua_pushboolean(L, forward);
+        lua_rawseti(L, -2, 2);
+        lua_rawseti(L, -2, n);
+    }
+    return 1;
+}
+/* _HostEdgeQuality(spatialID) -> qualityOfHorizontalMeasurement, or nil. */
+static int lp_edge_quality(lua_State *L) {
+    size_t slen = 0;
+    const char *sid = luaL_checklstring(L, 1, &slen);
+    int q = tgp_edge_quality(edge_rcid(sid, slen));
+    if (q == 0) return 0;
+    char v[16];
+    snprintf(v, sizeof v, "%d", q);
+    lua_pushstring(L, v);
+    return 1;
+}
+/* _HostDangerSettings(featureID): SafetyContour, SafetyDepth, and
+ * ShallowWaterDangers of the feature in a danger pass, as encoded values. With
+ * no argument: whether the pass is a danger pass. */
+static int lp_danger_settings(lua_State *L) {
+    double contour = 0, depth = 0;
+    int shallow = 0;
+    if (lua_isnoneornil(L, 1)) {
+        lua_pushboolean(L, tgp_danger_settings(0, &contour, &depth, &shallow));
+        return 1;
+    }
+    if (!tgp_danger_settings(check_fid(L, 1), &contour, &depth, &shallow)) return 0;
+    char num[64];
+    snprintf(num, sizeof num, "%.10g", contour);
+    lua_pushstring(L, num);
+    snprintf(num, sizeof num, "%.10g", depth);
+    lua_pushstring(L, num);
+    lua_pushstring(L, shallow ? "true" : "false");
+    return 3;
+}
 /* HostSpatialGetAssociatedFeatureIDs(spatialID): for a POINT spatial ("<fid>#P"),
  * return the feature IDs co-located with <fid> so LightFlareAndDescription's
  * co-located-light rule (the 45-degree flare — an S-101 portrayal DEFAULT; S-65
- * does not derive flareBearing for this) can run. Line/area spatials (#S/#M/#exterior)
- * return an empty list, so the curve/area rules that also read AssociatedFeatures are
- * unaffected. IDs are the decimal feature indices lp_feature_ids/featureCache use. */
+ * does not derive flareBearing for this) can run. For an EDGE spatial ("<rcid>#E"),
+ * return the features on the edge, so DEPARE03 finds the safety contour. Each other
+ * spatial returns an empty list. IDs are the decimal feature indices lp_feature_ids/featureCache use. */
 static int lp_spatial_assoc_features(lua_State *L) {
     size_t slen = 0;
     const char *sid = luaL_checklstring(L, 1, &slen);
     lua_newtable(L);
-    if (slen < 3 || sid[slen - 2] != '#' || sid[slen - 1] != 'P') return 1; /* points only */
-    size_t i = fid_parse(L, sid, slen - 2); /* the "<fid>" prefix */
     size_t buf[64];
-    size_t n = tgp_colocated(i, buf, sizeof buf / sizeof buf[0]);
+    size_t n = 0;
+    unsigned int rcid = edge_rcid(sid, slen);
+    if (rcid != 0) {
+        n = tgp_edge_features(rcid, buf, sizeof buf / sizeof buf[0]);
+    } else if (slen >= 3 && sid[slen - 2] == '#' && sid[slen - 1] == 'P') {
+        size_t i = fid_parse(L, sid, slen - 2); /* the "<fid>" prefix */
+        n = tgp_colocated(i, buf, sizeof buf / sizeof buf[0]);
+    }
     for (size_t k = 0; k < n; k++) {
         char id[24];
         snprintf(id, sizeof id, "%zu", buf[k]);
@@ -1036,7 +1127,25 @@ static int lp_feature_simple_attr(lua_State *L) { /* (id, path, code) -> {value(
         int is_list = vt != NULL &&
             ((vtl == 11 && memcmp(vt, "enumeration", 11) == 0) ||
              (vtl == 7 && memcmp(vt, "integer", 7) == 0));
-        if (is_list) {
+        /* The signalGroup of a rhythm (rhythmOfLight, sectorCharacteristics) is a
+         * list: SIGGRP "(6)(1)" of Q(6)+LFl has one group in brackets for each
+         * rhythm. Each value keeps its brackets. The signalGroup of a feature (a
+         * fog signal, a radar beacon) has one value. */
+        int is_groups = path && *path && strcmp(code, "signalGroup") == 0;
+        if (is_groups) {
+            int idx = 1;
+            const char *p = v, *vend = v + len;
+            while (p < vend) {
+                while (p < vend && (*p == ',' || *p == ' ')) p++;
+                const char *s = p;
+                while (p < vend && *p != ')') p++;
+                if (p < vend) p++; /* the bracket */
+                if (p > s) {
+                    lua_pushlstring(L, s, (size_t)(p - s));
+                    lua_rawseti(L, -2, idx++);
+                }
+            }
+        } else if (is_list) {
             int idx = 1;
             const char *start = v;
             const char *vend = v + len;
@@ -1052,6 +1161,11 @@ static int lp_feature_simple_attr(lua_State *L) { /* (id, path, code) -> {value(
                     start = p + 1;
                 }
             }
+        } else if (len == 0 && vt != NULL && vtl == 4 && memcmp(vt, "real", 4) == 0) {
+            /* A number that is there with no value is unknown. ConvertEncodedValue
+             * reads the marker of the rules for it, and stops at an empty text. */
+            lua_getglobal(L, "unknownAttributeValueString");
+            lua_rawseti(L, -2, 1);
         } else {
             lua_pushlstring(L, v, len);
             lua_rawseti(L, -2, 1);
@@ -1075,6 +1189,70 @@ static int lp_store(lua_State *L) { /* tg_store(index, instr) */
     size_t len = 0;
     const char *s = lua_tolstring(L, 2, &len);
     tgp_emit(i, s ? s : "", len);
+    return 0;
+}
+
+/* ---- the rule trace ----------------------------------------------------------
+ * A Lua call hook, set only while a traced feature is in dispatch. It reports
+ * each Lua function of a rule chunk that runs: the chunk source ("@Name.lua"
+ * from the embedded searcher, "@DIR/Name.lua" from a rules folder) and the
+ * line of its definition. The framework chunks, the C functions, the chunk
+ * bodies that `require` runs, and the driver strings are not reported. The
+ * hook uses the C debug API; the rules still have no `debug` library. */
+static int tg_framework_chunk(const char *base) {
+    static const char *const fw[] = {"S100Scripting.lua", "PortrayalModel.lua",
+                                     "PortrayalAPI.lua", "main.lua", NULL};
+    for (const char *const *f = fw; *f; f++)
+        if (strcmp(base, *f) == 0) return 1;
+    return 0;
+}
+
+static void tg_trace_hook(lua_State *L, lua_Debug *ar) {
+    if (!lua_getinfo(L, "nS", ar)) return;
+    if (ar->what == NULL || strcmp(ar->what, "Lua") != 0) return;
+    const char *src = ar->source;
+    if (src == NULL || src[0] != '@') return;
+    src++;
+    const char *base = src;
+    for (const char *p = src; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    if (tg_framework_chunk(base)) return;
+    const char *name = ar->name ? ar->name : "";
+    tgp_trace(TG_TRACE_CALL, 0, name, strlen(name), src, strlen(src),
+              ar->linedefined > 0 ? ar->linedefined : 0);
+}
+
+/* tg_trace_ids() -> a set {id = true} of the traced feature IDs, or nil when
+ * the pass has no trace. */
+static int lp_trace_ids(lua_State *L) {
+    size_t n = tgp_count();
+    if (tgp_traced(0) < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_newtable(L);
+    for (size_t i = 0; i < n; i++) {
+        if (tgp_traced(i) != 1) continue;
+        char id[24];
+        snprintf(id, sizeof id, "%zu", i);
+        lua_pushboolean(L, 1);
+        lua_setfield(L, -2, id);
+    }
+    return 1;
+}
+/* tg_trace_begin(id): open the dispatch window of a traced feature and set
+ * the call hook. tg_trace_end(): clear the hook and close the window. */
+static int lp_trace_begin(lua_State *L) {
+    size_t i = check_fid(L, 1);
+    tgp_trace(TG_TRACE_BEGIN, i, NULL, 0, NULL, 0, 0);
+    tg_trace_active = 1;
+    lua_sethook(L, tg_trace_hook, LUA_MASKCALL, 0);
+    return 0;
+}
+static int lp_trace_end(lua_State *L) {
+    lua_sethook(L, NULL, 0, 0);
+    tg_trace_active = 0;
+    tgp_trace(TG_TRACE_END, 0, NULL, 0, NULL, 0, 0);
     return 0;
 }
 
@@ -1158,9 +1336,15 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
     lua_register(L, "_HostFeaturePoints", lp_feature_points);
     lua_register(L, "HostFeatureGetSimpleAttribute", lp_feature_simple_attr);
     lua_register(L, "HostFeatureGetComplexAttributeCount", lp_feature_complex_count);
+    lua_register(L, "_HostFeatureEdges", lp_feature_edges);
+    lua_register(L, "_HostEdgeQuality", lp_edge_quality);
+    lua_register(L, "_HostDangerSettings", lp_danger_settings);
     lua_register(L, "HostPortrayalEmit", l_true);
     lua_register(L, "HostDebuggerEntry", l_debug_entry);
     lua_register(L, "tg_store", lp_store);
+    lua_register(L, "tg_trace_ids", lp_trace_ids);
+    lua_register(L, "tg_trace_begin", lp_trace_begin);
+    lua_register(L, "tg_trace_end", lp_trace_end);
     lua_register(L, "HostGetComplexAttributeTypeCodes", lp_complex_codes);
     lua_register(L, "HostGetComplexAttributeTypeInfo", lp_complex_info);
     /* information types (SpatialQuality etc., served from the catalogue); the
@@ -1196,9 +1380,15 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
     // then re-reads `self.Spatial`, and a nil leaves the field absent so the
     // re-read re-enters GetSpatial forever (the OBSTRN/WRECKS "C stack overflow").
     // Line/area boundary geometry isn't read here — scene attaches it directly.
+    // The boundary of a depth area is one curve per edge (`#E`), in the composite
+    // curve `#R`: DEPARE03 reads the features on each edge. A line or an area with
+    // edges of different position quality has the same form.
     static const char *glue =
         "function HostFeatureGetSpatialAssociations(fid)\n"
         "  local pt=_HostFeaturePrimitive(fid); if pt=='' then return nil end\n"
+        "  if pt=='Curve' and _HostFeatureEdges(fid)[1] then\n"
+        "    return {Type='array:SpatialAssociation', CreateSpatialAssociation('CompositeCurve', fid..'#R', Orientation.Forward)}\n"
+        "  end\n"
         "  local arr={Type='array:SpatialAssociation'}\n"
         "  arr[1]=CreateSpatialAssociation(pt, fid..'#'..string.sub(pt,1,1), Orientation.Forward)\n"
         "  return arr\nend\n"
@@ -1206,8 +1396,17 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
         "  local suf=string.sub(sid,-2)\n"
         "  if suf=='#S' then\n"
         "    local fid=string.sub(sid,1,-3)\n"
+        "    if _HostFeatureEdges(fid)[1] then\n"
+        "      return CreateSurface(CreateSpatialAssociation('CompositeCurve', fid..'#R', Orientation.Forward), {})\n"
+        "    end\n"
         "    local ext=CreateSpatialAssociation('Curve', fid..'#exterior', Orientation.Forward)\n"
         "    return CreateSurface(ext, {})\n  end\n"
+        "  if suf=='#R' then\n"
+        "    local arr={Type='array:SpatialAssociation'}\n"
+        "    for i,e in ipairs(_HostFeatureEdges(string.sub(sid,1,-3))) do\n"
+        "      arr[i]=CreateSpatialAssociation('Curve', e[1], e[2] and Orientation.Forward or Orientation.Reverse)\n"
+        "    end\n"
+        "    return CreateCompositeCurve(arr)\n  end\n"
         "  if suf=='#M' then\n"
         "    local fid=string.sub(sid,1,-3)\n"
         "    local pts=_HostFeaturePoints(fid)\n"
@@ -1227,10 +1426,13 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
          * feature root (s101_adapt s65RemapQuapos), so a feature that carries it
          * exposes ONE SpatialQuality association on every spatial of its geometry —
          * the same per-feature granularity as the scene force_dash approximation.
+         * An edge spatial (`#E`) has the quality of its own edge.
          * This lights the real rule branches: QUAPNT02's LOWACC01 mark, QUALIN02's
          * LOWACC21 coastline, DEPCNT03/DEPARE03's dashed low-accuracy contours. */
         "function HostSpatialGetAssociatedInformationIDs(sid, assoc, role)\n"
         "  if assoc~='SpatialAssociation' then return nil end\n"
+        "  if string.sub(sid,-2)=='#E' then\n"
+        "    return _HostEdgeQuality(sid) and { sid..'#SQ' } or nil\n  end\n"
         "  local fid=string.match(sid,'^(.-)#')\n"
         "  if not fid then return nil end\n"
         "  local v=HostFeatureGetSimpleAttribute(fid,'','qualityOfHorizontalMeasurement')\n"
@@ -1242,6 +1444,7 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
         "function HostInformationTypeGetSimpleAttribute(iid, path, code)\n"
         "  if code=='qualityOfHorizontalMeasurement' then\n"
         "    local fid=string.match(iid,'^(.-)#SQ$')\n"
+        "    if fid and string.sub(fid,-2)=='#E' then return { _HostEdgeQuality(fid) } end\n"
         "    if fid then return HostFeatureGetSimpleAttribute(fid,'',code) end\n"
         "  end\n"
         "  return {}\nend\n";
@@ -1280,7 +1483,31 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
         "function HostPortrayalEmit(ref, instr, observed)\n"
         "  tg_store(tonumber(ref), instr or '')\n"
         "  return true\nend\n"
-        "PortrayalMain()\n";
+        /* A traced pass runs the same features in the same order, through
+         * PortrayalMain(featureIDs): each traced feature alone, inside its trace
+         * window, and the runs of untraced features between them. */
+        "local tids = tg_trace_ids()\n"
+        "if tids then\n"
+        "  local run = {}\n"
+        "  for _, id in ipairs(HostGetFeatureIDs()) do\n"
+        "    if tids[id] then\n"
+        "      if #run > 0 then PortrayalMain(run); run = {} end\n"
+        "      tg_trace_begin(id); PortrayalMain({id}); tg_trace_end()\n"
+        "    else run[#run + 1] = id end\n"
+        "  end\n"
+        "  if #run > 0 then PortrayalMain(run) end\n"
+        /* A danger pass gives each feature its own settings. */
+        "elseif _HostDangerSettings() then\n"
+        "  for _, id in ipairs(HostGetFeatureIDs()) do\n"
+        "    local contour, depth, shallow = _HostDangerSettings(id)\n"
+        "    PortrayalSetContextParameter('SafetyContour', contour)\n"
+        "    PortrayalSetContextParameter('SafetyDepth', depth)\n"
+        "    PortrayalSetContextParameter('ShallowWaterDangers', shallow)\n"
+        "    PortrayalMain({id})\n"
+        "  end\n"
+        "else\n"
+        "  PortrayalMain()\n"
+        "end\n";
     lua_pushboolean(L, g_portray_quiet);
     lua_setglobal(L, "QUIET");
     /* The pass's S-101 context parameters, read by the driver's cp() lines.
@@ -1291,6 +1518,7 @@ int tg_portray_run(const char *dir, size_t dir_len, const tg_portray_ctx *ctx) {
         fprintf(stderr, "[s101] dispatch: %s\n", lua_tostring(L, -1));
         rc = -4;
     }
+    tg_trace_active = 0; /* a dispatch error can leave the window open */
     lua_close(L);
     return rc;
 }

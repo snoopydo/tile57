@@ -1,0 +1,22 @@
+.{
+    // The symbology view is a package of its own, so that only
+    // `zig build symbology` fetches and builds ztk. The build of tile57
+    // never reads this file.
+    .name = .tile57_symbology,
+    .version = "0.0.0-dev",
+    .fingerprint = 0x5c80b55d54d703ea,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // The tile57:: commands of ztcl (bindings/tcl). The module takes the
+        // ztcl of the host, and it has the tile57 module of the repo.
+        .tile57_tcl = .{ .path = "../../bindings/tcl" },
+        // Tk in Zig, pinned to one commit. The host takes ztcl from ztk,
+        // so the package has one ztcl.
+        .ztk = .{
+            .url = "git+https://github.com/beetlebugorg/ztk#3d566026e35fed558fd66b873047f26b3f2162c2",
+            .hash = "ztk-1.0.0-beta.27-pPTF2JFwMQE2tO4tU7rOBRjH8q48W_VUsi66zizX074i",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "app_host.zig", "web.zig", "web_root.zig", "web_wasi.zig", "app", "web", "test" },
+}

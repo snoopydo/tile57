@@ -29,8 +29,11 @@ pub const Scheme = enum(c_int) { day = 0, dusk = 1, night = 2 };
 pub const DepthUnit = enum(c_int) { meters = 0, feet = 1 };
 pub const BoundaryStyle = enum(c_int) { symbolized = 0, plain = 1 }; // S-52 §8.6.1
 
-/// The S-52 mariner display options. Defaults match the recreational web
-/// client's defaults.
+/// The S-52 mariner display options. The defaults are for smaller boats, and
+/// not the ones of S-52: the safety contour and the safety depth are 10 m
+/// (S-52 has 30 m), and the dangers in shallow water are on. So a danger
+/// between 10 and 30 m has only its own symbol, and no danger mark, until the
+/// mariner sets a deeper contour.
 pub const Settings = struct {
     // -- colour scheme (S-52 day/dusk/night palette) --
     scheme: Scheme = .day,
@@ -80,7 +83,12 @@ pub const Settings = struct {
     data_quality: bool = false,
     show_inform_callouts: bool = false,
     show_meta_bounds: bool = false,
-    show_isolated_dangers_shallow: bool = false,
+    /// The marks of dangers in unsafe water (ISODGR01). On at the start, so
+    /// that a boat with a small draft sees a rock in shallow water (#112).
+    show_isolated_dangers_shallow: bool = true,
+    /// The shallow water pattern DIAMOND1 on each depth area that is not deeper
+    /// than the safety contour (S-52 PresLib 10.5.7). S-52 has it off by default.
+    shallow_pattern: bool = false,
 
     // -- overscale indication (S-52 §10.1.10, ON by default) --
     // AP(OVERSC01) vertical-line hatch over regions whose best displayed data is
@@ -98,6 +106,10 @@ pub const Settings = struct {
     text_names: bool = true,
     show_light_descriptions: bool = true,
     text_other: bool = true,
+    /// Labels in the form of the S-101 rules: "by" and "bn" before the name of a
+    /// buoy and a beacon, and the seabed as an abbreviation ("S"). Off shows the
+    /// name alone and the seabed in words ("sand"). The bake stores the two forms.
+    official_text: bool = false,
     /// The mariner's label language, as an ISO 639-2 code. Empty draws the
     /// portrayed name. A code the chart states draws that language's name. Any
     /// other code still draws an S-57 national name, because S-57 records no
@@ -111,14 +123,20 @@ pub const Settings = struct {
     // groups the mariner has turned OFF. null/empty = every viewing group shown
     // (default); a non-empty list hides features whose raw `vg` (the tile property,
     // already baked) is in the off-set and shows everything else — so any new
-    // catalogue group defaults visible. Features without a `vg` always show. Matches
-    // the host's `viewingGroupsOff` model.
+    // catalogue group defaults visible. Features without a `vg` always show. A symbol
+    // can have a second group (`vg2`): 27050 hides the topmarks alone, 90011 the marks
+    // of low accuracy, and 90022 the marks of dates. A text group (21 for the names of
+    // aids) hides its texts; the important texts (11) always show. Matches the host's
+    // `viewingGroupsOff` model.
     viewing_groups_off: ?[]const i32 = null,
 
     // -- date-dependent display (S-52 §10.4.1.1) --
     date_dependent: bool = true,
-    highlight_date_dependent: bool = false,
-    date_view: []const u8 = "", // pinned viewing date "YYYYMMDD" (empty = today)
+    // An object with dates shows SY(CHDATD01). With a viewing date, the objects
+    // outside their dates do not show. With none ("", the default) every object
+    // stays, so the mark is on by default.
+    highlight_date_dependent: bool = true,
+    date_view: []const u8 = "", // "YYYYMMDD", "today" (the clock of the host), or "" (no viewing date)
 
     // -- SCAMIN gating override (host ?ignoreScamin debug toggle) — NOT an S-52
     // display setting; a render-time transport flag the C ABI carries through to
@@ -332,6 +350,15 @@ pub fn contourLabelColor(b: B, scheme: Scheme, palette: *const ObjectMap) !Value
 
 // ---- depth shading (SEABED01) ----------------------------------------------
 
+/// A contour of the mariner as the depth tests of the tiles compare it. The
+/// tiles have `drval1` and `drval2` as 32-bit floats, so the contour is rounded
+/// the same way. Without it a depth of 3.6 m reads as 3.5999999, and an area
+/// from 3.6 m is not as deep as a contour of 3.6 m.
+pub fn tileDepth(x: f64) f64 {
+    if (!std.math.isFinite(x)) return x;
+    return @as(f32, @floatCast(x));
+}
+
 // DRVAL1/DRVAL2 vs the mariner's contours -> a depth colour token. Deepest band
 // first (first match in a `case` wins). `>= X && > X` on both bounds per spec.
 pub fn seabedTokenExpr(b: B, m: *const Settings) !Value {
@@ -339,8 +366,8 @@ pub fn seabedTokenExpr(b: B, m: *const Settings) !Value {
     const d2 = try b.coalesce(try b.get("drval2"), b.int(0));
     const band = struct {
         fn make(bb: B, dd1: Value, dd2: Value, x: f64) !Value {
-            const ge = try bb.arr(&.{ bb.s(">="), dd1, try bb.flt(x) });
-            const gt = try bb.arr(&.{ bb.s(">"), dd2, try bb.flt(x) });
+            const ge = try bb.arr(&.{ bb.s(">="), dd1, try bb.flt(tileDepth(x)) });
+            const gt = try bb.arr(&.{ bb.s(">"), dd2, try bb.flt(tileDepth(x)) });
             return bb.arr(&.{ bb.s("all"), ge, gt });
         }
     }.make;
@@ -381,13 +408,138 @@ pub fn seabedShallowFilter(b: B, m: *const Settings) !Value {
     const d2 = try b.coalesce(try b.get("drval2"), b.int(0));
     const safe = try b.arr(&.{
         b.s("all"),
-        try b.arr(&.{ b.s(">="), d1, try b.flt(m.safety_contour) }),
-        try b.arr(&.{ b.s(">"), d2, try b.flt(m.safety_contour) }),
+        try b.arr(&.{ b.s(">="), d1, try b.flt(tileDepth(m.safety_contour)) }),
+        try b.arr(&.{ b.s(">"), d2, try b.flt(tileDepth(m.safety_contour)) }),
     });
     return b.arr(&.{
         b.s("all"),
         try b.arr(&.{ b.s("has"), b.s("drval1") }),
         try b.arr(&.{ b.s("!"), safe }),
+    });
+}
+
+/// The viewing group of a direction of buoyage (S-101 LocalDirectionOfBuoyage).
+/// The other drawings of M_NSYS are limits of the meta object, with no group.
+pub const VG_BUOYAGE_DIRECTION = 27040;
+
+/// The shallow water pattern shows: its switch is on, and its viewing group is
+/// not off.
+pub fn shallowPatternOn(m: *const Settings) bool {
+    if (!m.shallow_pattern) return false;
+    for (m.viewing_groups_off orelse return true) |g| if (g == 90000) return false;
+    return true;
+}
+
+// The safety contour lines (S-101 DEPARE03) for the live safety contour: the
+// contour of the edge has the value, or one side is safe and the other is not.
+// A line with no safety_lo has land on its unsafe side. The engine twin is
+// SafetyEdge.shows in render/surface.zig; keep the two in step.
+pub fn safetyEdgeFilter(b: B, m: *const Settings) !Value {
+    const safety = try b.flt(m.safety_contour);
+    return b.arr(&.{
+        b.s("any"),
+        try b.arr(&.{ b.s("=="), try b.get("valdco"), safety }),
+        try b.arr(&.{
+            b.s("all"),
+            try b.arr(&.{ b.s("<"), try b.coalesce(try b.get("safety_lo"), b.int(-1_000_000)), safety }),
+            try b.arr(&.{ b.s(">="), try b.coalesce(try b.get("safety_hi"), b.int(-1_000_000)), safety }),
+        }),
+    });
+}
+
+/// The viewing group of an isolated danger in safe water (S-101 UDWHAZ05).
+pub const VG_ISOLATED_DANGER: i32 = 14010;
+
+/// The viewing groups of the dangers in unsafe water (S-101 UDWHAZ05).
+pub const VG_SHALLOW_DANGERS = [_]i32{ 24020, 24050 };
+
+// The dangers in unsafe water. They have a switch of their own, so they show with
+// the Standard display off too. The engine twin is liveCategory in
+// render/resolve.zig.
+fn shallowDangers(b: B) !Value {
+    var groups = Array.init(b.a);
+    for (VG_SHALLOW_DANGERS) |vg| try groups.append(b.int(vg));
+    return b.arr(&.{ b.s("in"), try b.coalesce(try b.get("vg"), b.int(0)), try b.arr(&.{ b.s("literal"), .{ .array = groups } }) });
+}
+
+/// A setting of the mariner as the depth of a danger is compared with it. The
+/// engine twin is Danger.metres in render/surface.zig.
+fn dangerMetres(setting: f64) f64 {
+    return @round(setting * 1e6) / 1e6;
+}
+
+// The marks of a danger show only for the settings of their result: `danger` is
+// 1 for a danger below the safety contour or in unsafe water, 2 for one in safe
+// water, and 3 for one in unsafe water when the mariner shows these. The marks
+// with `danger_deep` are for one side of the safety depth too. A feature with no
+// `danger`, or with 0, always passes. The engine twin is Danger.shows in
+// render/surface.zig; keep the two in step.
+pub fn dangerFilter(b: B, m: *const Settings) !Value {
+    const contour = try b.flt(dangerMetres(m.safety_contour));
+    const water = try b.coalesce(try b.get("danger_hi"), b.int(1_000_000));
+    const unsafe = if (m.show_isolated_dangers_shallow)
+        try b.arr(&.{ b.s("case"), try b.arr(&.{ b.s(">="), water, b.int(0) }), b.int(3), b.int(1) })
+    else
+        b.int(1);
+    const result = try b.arr(&.{
+        b.s("case"),
+        try b.arr(&.{ b.s(">"), try b.coalesce(try b.get("danger_lo"), b.int(-1_000_000)), contour }),
+        b.int(1),
+        try b.arr(&.{ b.s(">="), water, contour }),
+        b.int(2),
+        unsafe,
+    });
+    const below = try b.arr(&.{
+        b.s("case"),
+        try b.arr(&.{ b.s(">"), try b.coalesce(try b.get("danger_lo"), b.int(-1_000_000)), try b.flt(dangerMetres(m.safety_depth)) }),
+        b.int(1),
+        b.int(0),
+    });
+    return b.arr(&.{
+        b.s("any"),
+        try b.arr(&.{ b.s("=="), try b.coalesce(try b.get("danger"), b.int(0)), b.int(0) }),
+        try b.arr(&.{
+            b.s("all"),
+            try b.arr(&.{ b.s("=="), try b.get("danger"), result }),
+            try b.arr(&.{
+                b.s("any"),
+                try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("has"), b.s("danger_deep") }) }),
+                try b.arr(&.{ b.s("=="), try b.get("danger_deep"), below }),
+            }),
+        }),
+    });
+}
+
+// A danger of a tile that is older than tile57/4: the tile has no `danger`, so it
+// cannot tell an isolated danger from another one. Its marks then pass the gates
+// that hide an object, for each depth not below the safety contour and for no
+// depth. The engine twin is Danger.mustShow in render/surface.zig.
+pub fn dangerMustShow(b: B, m: *const Settings) !Value {
+    const depth = try b.coalesce(try b.get("danger_depth"), try b.coalesce(try b.get("depth"), b.int(-1_000_000)));
+    const classes = try b.arr(&.{ b.s("OBSTRN"), b.s("WRECKS"), b.s("UWTROC"), b.s("Obstruction"), b.s("Wreck"), b.s("UnderwaterAwashRock") });
+    return b.arr(&.{
+        b.s("all"),
+        try b.arr(&.{ b.s("match"), try b.coalesce(try b.get("class"), b.s("")), classes, b.boolean(true), b.boolean(false) }),
+        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("has"), b.s("danger") }) }),
+        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("has"), b.s("text") }) }),
+        try b.arr(&.{ b.s("<="), depth, try b.flt(dangerMetres(m.safety_contour)) }),
+        try b.arr(&.{
+            b.s("!"),
+            try b.arr(&.{ b.s("in"), try b.coalesce(try b.get("symbol_name"), b.s("")), try b.arr(&.{ b.s("literal"), try b.arr(&.{ b.s("INFORM01"), b.s("CHDATD01") }) }) }),
+        }),
+    });
+}
+
+// A zone of bathymetric data quality shows only for a safety contour in its
+// depth range (S-101 QualityOfBathymetricData). A feature with no range has no
+// limit. The engine twin is ZoneRange.shows in render/surface.zig; keep the two
+// in step.
+pub fn zoneFilter(b: B, m: *const Settings) !Value {
+    const contour = try b.flt(@ceil(m.safety_contour * 10) / 10);
+    return b.arr(&.{
+        b.s("all"),
+        try b.arr(&.{ b.s("<="), try b.coalesce(try b.get("zone_lo"), b.int(-1_000_000)), contour }),
+        try b.arr(&.{ b.s(">="), try b.coalesce(try b.get("zone_hi"), b.int(1_000_000)), contour }),
     });
 }
 
@@ -421,8 +573,8 @@ pub fn soundingsIconImage(b: B, m: *const Settings) !Value {
     });
 }
 
-// OBSTRN06/WRECKS05: a danger symbol deeper than the live safety contour swaps to
-// the less-prominent DANGER02 (sym_deep). pivot_center draws the "ctr:" variant.
+// OBSTRN07/WRECKS05: a danger symbol deeper than the live safety depth swaps to
+// the less-prominent DANGER02 (sym_deep). The image name is the S-101 symbol ID.
 //
 // A depth-contour label rides this layer too, as the composed SAFCON glyph run
 // its unit calls for — safcon in metres, safcon_ft in feet, the same swap
@@ -431,23 +583,17 @@ pub fn soundingsIconImage(b: B, m: *const Settings) !Value {
 // label rather than nothing.
 pub fn pointSymbolImage(b: B, m: *const Settings) !Value {
     const contour = if (m.depth_unit == .feet) "safcon_ft" else "safcon";
-    const name = try b.arr(&.{
+    return b.arr(&.{
         b.s("case"),
         try b.arr(&.{ b.s("has"), b.s(contour) }),
         try b.get(contour),
         try b.arr(&.{
             b.s("all"),
             try b.arr(&.{ b.s("has"), b.s("sym_deep") }),
-            try b.arr(&.{ b.s(">"), try b.coalesce(try b.get("danger_depth"), b.int(0)), try b.flt(m.safety_contour) }),
+            try b.arr(&.{ b.s(">"), try b.coalesce(try b.get("danger_depth"), b.int(0)), try b.flt(m.safety_depth) }),
         }),
         try b.get("sym_deep"),
         try b.get("symbol_name"),
-    });
-    return b.arr(&.{
-        b.s("case"),
-        try b.arr(&.{ b.s("=="), try b.coalesce(try b.get("pivot_center"), b.int(0)), b.int(1) }),
-        try b.arr(&.{ b.s("concat"), b.s("ctr:"), name }),
-        name,
     });
 }
 
@@ -471,13 +617,15 @@ pub fn contourLabelField(b: B, m: *const Settings) !Value {
 
 // The label text-field. The bake stores twins beside the portrayed string:
 // text_ft, a dredged area's depth in feet, and one text_<lang> per language the
-// chart states. Each setting reads its twin and falls back to `text`, so a
-// chart baked before a twin existed still labels.
+// chart states. With `official_text`, text_official and text_official_<lang>
+// come before the text that they are the official form of. Each setting reads its
+// twin and falls back to `text`, so a chart baked before a twin existed still
+// labels.
 //
 // A feature has at most one of the two kinds, so their relative order in the
 // coalesce has no effect.
 pub fn labelTextField(b: B, m: *const Settings) !Value {
-    var terms: [6]Value = undefined;
+    var terms: [9]Value = undefined;
     var n: usize = 0;
     terms[n] = b.s("coalesce");
     n += 1;
@@ -486,13 +634,25 @@ pub fn labelTextField(b: B, m: *const Settings) !Value {
         // states no language. The key is allocated, because the expression
         // holds the slice after this returns.
         const key = try std.fmt.allocPrint(b.a, "text_{s}", .{m.preferred_language});
+        if (m.official_text) {
+            terms[n] = try b.get(try std.fmt.allocPrint(b.a, "text_official_{s}", .{m.preferred_language}));
+            n += 1;
+        }
         terms[n] = try b.get(key);
         n += 1;
+        if (m.official_text) {
+            terms[n] = try b.get("text_official_und");
+            n += 1;
+        }
         terms[n] = try b.get("text_und");
         n += 1;
     }
     if (m.depth_unit == .feet) {
         terms[n] = try b.get("text_ft");
+        n += 1;
+    }
+    if (m.official_text) {
+        terms[n] = try b.get("text_official");
         n += 1;
     }
     terms[n] = try b.get("text");
@@ -516,28 +676,45 @@ pub fn isDataQuality(class: []const u8) bool {
         std.mem.eql(u8, class, "QualityOfBathymetricData");
 }
 
-// Display category (S-52 §10.3.4) + M_QUAL data-quality overlay.
+/// The classes of a spot sounding: the S-57 acronym, and the S-101 name that a
+/// native S-101 chart has.
+pub const SOUNDING_CLASSES = [_][]const u8{ "SOUNDG", "Sounding" };
+
+/// True when `class` is a spot sounding, which has a switch of its own. The
+/// depth of a danger is no spot sounding: it shows with the danger.
+pub fn isSounding(class: []const u8) bool {
+    for (SOUNDING_CLASSES) |c| if (std.mem.eql(u8, class, c)) return true;
+    return false;
+}
+
+// Display category (S-52 §10.3.4) + M_QUAL data-quality overlay + the switch of
+// the spot soundings. render/resolve.zig categoryVisible is the same gate for the
+// native surfaces.
 //
-// Reads the tile57/3 precomputes: `display_category` (the always-present int
-// the bake emits; no tile carries a `cat` property), `iso` (1 on ISODGR01, replacing the symbol_name string compare)
-// and `mq` (1 on M_QUAL, replacing the class string compare).
+// Reads `display_category` (the always-present int the bake emits; no tile
+// carries a `cat` property) and the tile57/3 precompute `mq` (1 on M_QUAL, replacing the class string compare).
 pub fn categoryFilter(b: B, m: *const Settings) !Value {
     var en = Array.init(b.a);
     if (m.display_base) try en.append(b.int(0));
     if (m.display_standard) try en.append(b.int(1));
     if (m.display_other) try en.append(b.int(2));
-    const isoCat: i64 = if (m.show_isolated_dangers_shallow) 1 else 0;
-    const cat = try b.arr(&.{
-        b.s("case"),
-        try b.arr(&.{ b.s("=="), try b.get("iso"), b.int(1) }),
-        b.int(isoCat),
-        try b.coalesce(try b.get("display_category"), b.int(1)),
-    });
+    const cat = try b.coalesce(try b.get("display_category"), b.int(1));
     const inCat = try b.arr(&.{ b.s("in"), cat, try b.arr(&.{ b.s("literal"), .{ .array = en } }) });
     const isQual = try b.arr(&.{ b.s("=="), try b.get("mq"), b.int(1) });
-    if (m.data_quality)
-        return b.arr(&.{ b.s("any"), isQual, try b.arr(&.{ b.s("all"), inCat, try b.arr(&.{ b.s("!"), isQual }) }) });
-    return b.arr(&.{ b.s("all"), inCat, try b.arr(&.{ b.s("!"), isQual }) });
+    const gate = if (m.data_quality)
+        try b.arr(&.{ b.s("any"), isQual, try b.arr(&.{ b.s("all"), inCat, try b.arr(&.{ b.s("!"), isQual }) }) })
+    else
+        try b.arr(&.{ b.s("all"), inCat, try b.arr(&.{ b.s("!"), isQual }) });
+    // Spot soundings have their own switch. When the host sets it, it replaces
+    // the category gate for the classes of isSounding. Unset adds no clause, so
+    // a sounding follows its category.
+    const on = m.show_soundings orelse return gate;
+    var classes = Array.init(b.a);
+    for (SOUNDING_CLASSES) |c| try classes.append(b.s(c));
+    const class = try b.coalesce(try b.get("class"), b.s(""));
+    const sounding = try b.arr(&.{ b.s("in"), class, try b.arr(&.{ b.s("literal"), .{ .array = classes } }) });
+    if (on) return b.arr(&.{ b.s("any"), sounding, gate });
+    return b.arr(&.{ b.s("all"), try b.arr(&.{ b.s("!"), sounding }), gate });
 }
 
 // NOAA band visibility: show a feature only if its baked `band` rank is enabled.
@@ -601,24 +778,35 @@ pub fn textGroupFilter(b: B, m: *const Settings) !Value {
             try b.arr(&.{ b.s("!="), g, b.int(23) }),
             try b.arr(&.{ b.s("match"), g, try namedSet(b), b.boolean(false), b.boolean(true) }),
         }));
-    return .{ .array = any };
+    const off = m.viewing_groups_off orelse return .{ .array = any };
+    if (off.len == 0) return .{ .array = any };
+    // A text group is a viewing group too, so the deny-list also turns it off.
+    return b.arr(&.{
+        b.s("all"),
+        .{ .array = any },
+        try b.arr(&.{ b.s("any"), try b.arr(&.{ b.s("=="), g, b.int(11) }), try groupOn(b, "tgrp", off) }),
+    });
 }
 
 // S-52 §14.5 fine-grained viewing-group selection — a DENY-LIST (the host's
 // `viewingGroupsOff` model). null/empty off-set =>
-// no filter (every group shown). Otherwise a feature shows iff it has no `vg`
-// (unbanded — always shown) OR its `vg` is NOT in the off-set, so any group the
-// host didn't list stays visible. Byte-identical to the host's s52-style.mjs
-// expression, so whichever backend builds the style produces the same filter.
+// no filter (every group shown). Otherwise a feature shows iff none of its
+// groups is in the off-set: `vg`, and the second group `vg2` of a symbol. A
+// feature with no group (unbanded) always shows, and any group the host didn't
+// list stays visible. The text groups are in textGroupFilter.
 pub fn viewingGroupFilter(b: B, m: *const Settings) !?Value {
     const off = m.viewing_groups_off orelse return null;
     if (off.len == 0) return null;
+    return try b.arr(&.{ b.s("all"), try groupOn(b, "vg", off), try groupOn(b, "vg2", off) });
+}
+
+fn groupOn(b: B, prop: []const u8, off: []const i32) !Value {
     var en = Array.init(b.a);
     for (off) |v| try en.append(b.int(v));
-    return try b.arr(&.{
+    return b.arr(&.{
         b.s("any"),
-        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("has"), b.s("vg") }) }),
-        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("in"), try b.get("vg"), try b.arr(&.{ b.s("literal"), .{ .array = en } }) }) }),
+        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("has"), b.s(prop) }) }),
+        try b.arr(&.{ b.s("!"), try b.arr(&.{ b.s("in"), try b.get(prop), try b.arr(&.{ b.s("literal"), .{ .array = en } }) }) }),
     });
 }
 
@@ -671,14 +859,16 @@ pub fn dateFilter(b: B, today_str: []const u8) !Value {
     });
 }
 
-// The viewing date "YYYYMMDD": the mariner's pinned date if set, else `now_unix`
-// (Unix epoch seconds, supplied by the host) rendered as a UTC calendar date.
-pub fn viewingDate(b: B, m: *const Settings, now_unix: i64) ![]const u8 {
+// The viewing date "YYYYMMDD" of the mariner, or null with none set. "today" is
+// `now_unix` (Unix epoch seconds, supplied by the host) as a UTC calendar date.
+// A text that is no date is no viewing date: it must not hide an object.
+pub fn viewingDate(b: B, m: *const Settings, now_unix: i64) !?[]const u8 {
     if (m.date_view.len == 8) {
         var digits = true;
         for (m.date_view) |c| digits = digits and (c >= '0' and c <= '9');
         if (digits) return m.date_view;
     }
+    if (!std.mem.eql(u8, m.date_view, "today")) return null;
     // C++ uses localtime; Zig keeps wall-clock behind Io and this module is
     // pure, so the host injects the epoch seconds and this renders them as UTC. A
     // date-boundary day off at worst, only when the mariner hasn't pinned a date.
@@ -686,7 +876,7 @@ pub fn viewingDate(b: B, m: *const Settings, now_unix: i64) ![]const u8 {
     const eday = (std.time.epoch.EpochSeconds{ .secs = secs }).getEpochDay();
     const yd = eday.calculateYearDay();
     const md = yd.calculateMonthDay();
-    return std.fmt.allocPrint(b.a, "{d:0>4}{d:0>2}{d:0>2}", .{ yd.year, md.month.numeric(), @as(u32, md.day_index) + 1 });
+    return try std.fmt.allocPrint(b.a, "{d:0>4}{d:0>2}{d:0>2}", .{ yd.year, md.month.numeric(), @as(u32, md.day_index) + 1 });
 }
 
 // The S-52 display filters AND-ed onto EVERY source:"chart" layer (category +
@@ -698,26 +888,42 @@ pub fn viewingDate(b: B, m: *const Settings, now_unix: i64) ![]const u8 {
 pub fn commonChartFilters(a: std.mem.Allocator, m: *const Settings, enabled_bands: ?[]const i32, now_unix: i64) ![]Value {
     const b = B{ .a = a };
     var clauses = Array.init(a);
-    try clauses.append(try categoryFilter(b, m));
+    const category = try categoryFilter(b, m);
+    // With each category on there is nothing for the other tests to add.
+    var shown = Array.init(a);
+    try shown.appendSlice(&.{ b.s("any"), category });
+    if (m.display_base and !(m.display_standard and m.display_other)) try shown.append(try dangerMustShow(b, m));
+    if (m.display_base and !m.display_standard and m.show_isolated_dangers_shallow) try shown.append(try shallowDangers(b));
+    try clauses.append(if (shown.items.len > 2) .{ .array = shown } else category);
+    try clauses.append(try dangerFilter(b, m));
+    if (m.data_quality) try clauses.append(try zoneFilter(b, m));
     if (enabled_bands) |eb| try clauses.append(try bandFilter(b, eb));
     try clauses.append(try boundaryFilter(b, m));
     try clauses.append(try pointStyleFilter(b, m));
     try clauses.append(try sectorFilter(b, m));
-    if (try viewingGroupFilter(b, m)) |vgf| try clauses.append(vgf); // §14.5 (future use; no-op when null)
+    if (try viewingGroupFilter(b, m)) |vgf| { // §14.5 (future use; no-op when null)
+        const hidden = std.mem.indexOfScalar(i32, m.viewing_groups_off.?, VG_ISOLATED_DANGER) != null;
+        try clauses.append(if (hidden) vgf else try b.arr(&.{ b.s("any"), vgf, try dangerMustShow(b, m) }));
+    }
     if (!m.show_inform_callouts)
         try clauses.append(try b.arr(&.{ b.s("!="), try b.coalesce(try b.get("symbol_name"), b.s("")), b.s("INFORM01") }));
     if (!m.highlight_date_dependent)
         try clauses.append(try b.arr(&.{ b.s("!="), try b.coalesce(try b.get("symbol_name"), b.s("")), b.s("CHDATD01") }));
     if (m.date_dependent)
-        try clauses.append(try dateFilter(b, try viewingDate(b, m, now_unix)));
+        if (try viewingDate(b, m, now_unix)) |date| try clauses.append(try dateFilter(b, date));
+    // The engine twin is resolve.metaObjectVisible.
     if (!m.show_meta_bounds)
         try clauses.append(try b.arr(&.{
-            b.s("!"),
+            b.s("any"),
             try b.arr(&.{
-                b.s("in"),
-                try b.coalesce(try b.get("class"), b.s("")),
-                try b.arr(&.{ b.s("literal"), try b.arr(&.{ b.s("M_NPUB"), b.s("M_NSYS"), b.s("M_COVR"), b.s("M_CSCL") }) }),
+                b.s("!"),
+                try b.arr(&.{
+                    b.s("in"),
+                    try b.coalesce(try b.get("class"), b.s("")),
+                    try b.arr(&.{ b.s("literal"), try b.arr(&.{ b.s("M_NPUB"), b.s("M_NSYS"), b.s("M_COVR"), b.s("M_CSCL") }) }),
+                }),
             }),
+            try b.arr(&.{ b.s("=="), try b.get("vg"), b.int(VG_BUOYAGE_DIRECTION) }),
         }));
     return clauses.items;
 }

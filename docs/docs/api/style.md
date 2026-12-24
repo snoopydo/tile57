@@ -21,14 +21,16 @@ Start from [`tile57_mariner_defaults`](https://beetlebug.org/tile57/reference/ti
 | `four_shade_water` | Four shades of water in place of two. |
 | `depth_unit` | Meters or feet for soundings and contour labels. |
 | `display_base`, `display_standard`, `display_other` | The S-52 display categories. |
-| `data_quality`, `show_inform_callouts`, `show_meta_bounds`, `show_isolated_dangers_shallow` | More layers of S-52 information. |
+| `data_quality`, `show_inform_callouts`, `show_meta_bounds`, `show_isolated_dangers_shallow` | More layers of S-52 information. The last field shows the isolated dangers in unsafe water, with the category Standard on or off. |
 | `boundary_style`, `simplified_points` | Plain or symbolized boundaries, and simplified or paper-chart point symbols. |
 | `show_full_sector_lines` | Sector legs to the nominal range of the light. |
 | `text_names`, `show_light_descriptions`, `text_other` | The text groups. |
-| `date_dependent`, `highlight_date_dependent`, `date_view` | The date filter. `date_view` is `YYYYMMDD`, or `""` for today. |
+| `official_text` | The labels as the S-101 rules write them: `by` or `bn` before the name of a buoy or a beacon, and the seabed as an abbreviation (`S`). Off, the default, shows the name alone and the seabed in words (`sand`). |
+| `date_dependent`, `highlight_date_dependent`, `date_view` | The date filter and the date mark. `date_view` is `YYYYMMDD`, or `today`. With `""` there is no viewing date: each object with dates stays on the chart with the mark `CHDATD01`. Only the style has the date filter. A picture (`png`, `pdf`) shows each object, with the mark. |
 | `ignore_scamin`, `scamin_filter_gate` | Debug switches of the SCAMIN gate. They are not S-52 settings. |
 | `size_scale`, `text_size_scale`, `sounding_size_scale` | Size factors. 0 in the last two means 1.0. |
 | `viewing_groups_off`, `viewing_groups_off_len` | The viewing groups that the mariner turned off (S-52 section 14.5). |
+| `shallow_pattern` | The pattern `DIAMOND1` on water that is not deeper than the safety contour (S-52 PresLib 10.5.7). Off by default. |
 | `show_overscale` | The overscale hatch (S-52 section 10.1.10). |
 | `soundings` | 0 follows the display category, 1 always shows soundings, and 2 always hides them. |
 | `device_scale` | The device pixels for each reference pixel of the surface outputs. 0 means 1.0. |

@@ -13,7 +13,7 @@ command {tile57 png} {
         - For an archive, the renderer replays the baked tiles.
         - For a folder, the compositor opens each `*.pmtiles` file below the folder and renders the composed view of all charts. A folder needs `--view`.
 
-        With Z X Y, the command renders one tile. With `--view`, it renders a view at any center, at a fractional zoom, at any size. `tile57 renderpng` is the same command.
+        With Z X Y, the command renders one tile. With `--view`, it renders a view at any center, at a fractional zoom, at any size. The world is 256 × 2^ZOOM pixels wide, for each source and each size of the image. `tile57 renderpng` is the same command.
     }
     argument SOURCE { summary {A chart (`.000`), a baked archive (`.pmtiles`), or a folder of baked archives.} }
     argument {Z X Y} { summary {The address of the tile to render.} }
@@ -60,6 +60,7 @@ command {tile57 png} {
         summary {The deep contour.}
     }
     option --two-shades { summary {Fills the water with two shades in place of four.} }
+    option --shallow-pattern { summary {Draws the pattern `DIAMOND1` on water that is not deeper than the safety contour.} }
     option --feet { summary {Shows depths in feet.} }
     option --language {
         synopsis {--language CODE}
@@ -68,6 +69,7 @@ command {tile57 png} {
     option --no-names { summary {Hides the names.} }
     option --no-light-text { summary {Hides the descriptions of lights.} }
     option --no-other-text { summary {Hides the other text.} }
+    option --official-text { summary {Writes the labels as the S-101 rules do: `by` or `bn` before the name of an aid, and the seabed as an abbreviation.} }
     option --no-other { summary {Hides the display category Other. The default shows it.} }
     option --over-image {
         summary {Removes the opaque fills of water and land, for a chart over a raster image.}
@@ -77,6 +79,8 @@ command {tile57 png} {
     option --no-soundings { summary {Hides the soundings.} }
     option --plain { summary {Draws plain boundaries in place of symbolized boundaries.} }
     option --simplified { summary {Draws simplified point symbols in place of paper chart symbols.} }
+    option --shallow-dangers { summary {Shows the isolated dangers in unsafe water. This is the default.} }
+    option --no-shallow-dangers { summary {Hides the marks of the isolated dangers in unsafe water.} }
     option --full-sectors { summary {Asks for light sector lines at full length.} }
     example {tile57 png US5MD1MC.000 14 4711 6263 -o tile.png --size 512} {
         wrote tile.png: tile 14/4711/6263, 512x512px

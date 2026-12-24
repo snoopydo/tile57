@@ -31,15 +31,17 @@
  * @property {boolean} show_inform_callouts   INFORM01 callouts.
  * @property {boolean} show_meta_bounds       Meta coverage/scale bounds.
  * @property {boolean} show_isolated_dangers_shallow  ISODGR01 in shallow water.
+ * @property {boolean} shallow_pattern        DIAMOND1 on water not deeper than the safety contour.
  * @property {BoundaryStyle} boundary_style   S-52 §8.6.1 area boundary style.
  * @property {boolean} simplified_points      Simplified vs paper-chart point symbols.
  * @property {boolean} show_full_sector_lines Full light-sector legs.
  * @property {boolean} text_names             Show name text group.
  * @property {boolean} show_light_descriptions Show light-description text.
  * @property {boolean} text_other             Show other text groups.
+ * @property {boolean} official_text          Labels in the form of the S-101 rules ("by Six", "S").
  * @property {boolean} date_dependent         Apply date-dependent display.
  * @property {boolean} highlight_date_dependent Highlight (CHDATD01) date features.
- * @property {string}  date_view              Pinned viewing date "YYYYMMDD" (""=today).
+ * @property {string}  date_view              Viewing date "YYYYMMDD" or "today" (""=none).
  */
 
 /**
@@ -63,15 +65,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   data_quality: false,
   show_inform_callouts: false,
   show_meta_bounds: false,
-  show_isolated_dangers_shallow: false,
+  show_isolated_dangers_shallow: true,
+  shallow_pattern: false,
   boundary_style: 'symbolized',
   simplified_points: false,
   show_full_sector_lines: false,
   text_names: true,
   show_light_descriptions: true,
   text_other: true,
+  official_text: false,
   date_dependent: true,
-  highlight_date_dependent: false,
+  highlight_date_dependent: true,
   date_view: '',
 });
 
@@ -122,7 +126,7 @@ export class StyleEngine {
    * @param {Partial<MarinerSettings>} [settings] Only the fields you want to
    *   change; omitted fields use the engine default.
    * @param {{ nowUnix?: number, asString?: boolean }} [opts]
-   *   nowUnix: epoch seconds used to resolve "today" when no date_view is pinned
+   *   nowUnix: epoch seconds that a date_view of "today" stands for
    *   (default: now). asString: return the raw JSON string instead of an object.
    * @returns {object|string} The MapLibre style.
    */
@@ -131,7 +135,9 @@ export class StyleEngine {
       throw new TypeError('settings must be an object');
     }
     const nowUnix = opts.nowUnix ?? Math.floor(Date.now() / 1000);
-    const json = JSON.stringify(settings);
+    // With no viewing date, no object is hidden by its dates. A module that is
+    // older than this file reads "" as today, so turn off its date filter.
+    const json = JSON.stringify(settings.date_view ? settings : { ...settings, date_dependent: false });
     const bytes = textEncoder.encode(json);
 
     const x = this._x;

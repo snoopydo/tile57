@@ -6,9 +6,11 @@
 # adds the page of the live demo and keeps the old anchors of the headings.
 # The plugin docs/fm/reference.tcl makes the pages of the reference from
 # docs/reference/*.tcl. The docs workflow builds the demo app into
-# docs/static/demo-app/ and the symbol catalogue into
-# docs/static/catalogue-app/, and renders the pictures of docs/docs/img/gen/
-# with scripts/docs-images.sh.
+# docs/static/demo-app/, the symbol catalogue into
+# docs/static/catalogue-app/, and the symbology app into
+# docs/static/symbology-app/. The page of the conformance results is
+# docs/static/conformance/, which tools/spec-page.tcl makes. It
+# renders the pictures of docs/docs/img/gen/ with scripts/docs-images.sh.
 format  1
 title   tile57
 url     https://beetlebug.org/tile57/
@@ -29,6 +31,8 @@ assets {
     docs/static/kit                  kit
     docs/static/demo-app             demo-app
     docs/static/catalogue-app        catalogue-app
+    docs/static/symbology-app        symbology-app
+    docs/static/conformance          conformance
 }
 pages {
     group Start
@@ -64,5 +68,8 @@ pages {
     docs/docs/glossary.md            glossary/              Glossary
     docs/docs/faq.md                 faq/                   FAQ
     docs/docs/limitations.md         limitations/           "Known limitations"
+    https://beetlebug.org/tile57/conformance/ ""            "Conformance results"
+    https://beetlebug.org/tile57/symbology-app/ ""          "Symbology and the Lab"
+    CHANGELOG.md                     changelog/             Changelog
     docs/docs/contributing.md        contributing/          Contributing
 }

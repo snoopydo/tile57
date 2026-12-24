@@ -23,6 +23,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const rs = @import("surface.zig");
 const resolve = @import("resolve.zig");
+const seethrough = @import("seethrough.zig");
 const tess = @import("tess.zig");
 const sym = @import("symbols.zig");
 const sndfrm = @import("sndfrm.zig");
@@ -216,6 +217,10 @@ pub const LabelCandidate = struct {
     indices: []const u32 = &.{},
     ax: f32, // world anchor
     ay: f32,
+    /// How far the rule puts the text below the anchor, in mm (declutter.Line).
+    dy_mm: f32 = 0,
+    /// The column of the text at its anchor (declutter.column).
+    column: u64 = 0,
     bx0: f32, // collision box, local px relative to the anchor
     by0: f32,
     bx1: f32,
@@ -390,7 +395,7 @@ const Geom = union(enum) {
     /// World-space rings, tessellated under `rule`.
     fill: struct { rings: []const []const rs.TilePoint, rule: tess.Rule },
     /// World-space polylines expanded to quads `half_w` reference px either side.
-    stroke: struct { lines: []const []const rs.TilePoint, half_w: f32, dash: rs.Dash },
+    stroke: struct { lines: []const []const rs.TilePoint, half_w: f32 },
     /// A symbol: world anchor plus local outline rings in reference px. Only the
     /// FALLBACK for a symbol the sprite atlas is missing; the atlas path is
     /// `.sprite`.
@@ -467,6 +472,7 @@ pub const GpuSurface = struct {
         .size_scale = sizeScale,
         .set_contour_ladder = setContourLadder,
         .draw_contour_label = drawContourLabel,
+        .shallow_pattern = shallowPattern,
         .draw_depth_text = drawDepthText,
     };
 
@@ -604,7 +610,7 @@ pub const GpuSurface = struct {
     fn beginScene(_: *anyopaque, _: u8) rs.Error!void {}
 
     fn beginFeature(ctx: *anyopaque, meta: *const rs.FeatureMeta) rs.Error!void {
-        sp(ctx).cur = meta.*;
+        sp(ctx).cur = resolve.liveMeta(meta, sp(ctx).settings);
     }
 
     fn endFeature(_: *anyopaque) rs.Error!void {}
@@ -623,7 +629,16 @@ pub const GpuSurface = struct {
         // symbols. Mirrors vector/pixel (which always did this).
         var eff = self.effSettings();
         const name = if (depth) |d| resolve.seabedToken(d, &eff) else token;
-        try self.push(.area, self.rgba(name), .{ .fill = .{ .rings = rings, .rule = .nonzero } });
+        const color = self.rgba(name);
+        const drawn = if (color[3] < 255) try seethrough.cut(self.a, rings) else rings;
+        if (drawn.len == 0) return;
+        try self.push(.area, color, .{ .fill = .{ .rings = drawn, .rule = .nonzero } });
+    }
+
+    fn shallowPattern(ctx: *anyopaque, depth: rs.DepthRange) bool {
+        const self = sp(ctx);
+        const eff = self.effSettings();
+        return resolve.shallowPattern(depth, &eff);
     }
 
     /// An area-fill pattern: the polygon interior, plus the cell to tile over it.
@@ -683,13 +698,70 @@ pub const GpuSurface = struct {
             }
         }
         try self.push(.line, self.rgba(token), .{ .stroke = .{
-            .lines = lines,
+            .lines = if (dsh.pattern()) |p| try self.dashRuns(lines, p) else lines,
             .half_w = @floatCast(@max(w, 0.5) * 0.5),
-            .dash = dsh,
         } });
         // A depth-contour value rides the line as a MAP-aligned, tangent-rotated
         // label candidate — the same placement the vector path emits.
         if (valdco) |v| try self.emitContourLabel(v, lines);
+    }
+
+    /// The marks of a dashed line as lines of their own: the host draws plain
+    /// triangles, so the scene has the gaps. The lengths are true at the zoom of
+    /// the tile, where the host draws it 256 px wide, as for the complex line
+    /// styles (scene/linestyle.zig).
+    fn dashRuns(self: *GpuSurface, lines: []const []const rs.TilePoint, pattern: [2]f64) ![]const []const rs.TilePoint {
+        const units = sndfrm.PX_PER_MM * self.refDev() * @as(f64, @floatFromInt(tile.EXTENT)) / 256.0;
+        const on = pattern[0] * units;
+        const period = on + pattern[1] * units;
+        if (!(on >= 1) or !(period < std.math.inf(f64))) return lines;
+        var out = std.ArrayList([]const rs.TilePoint).empty;
+        for (lines) |line| {
+            // No line of a real tile leaves the tile by much. A tile of another
+            // producer can, and its marks would fill the memory.
+            const far = 16 * tile.EXTENT;
+            for (line) |p| {
+                if (p.x < -far or p.x > far or p.y < -far or p.y > far) break;
+            } else {
+                try self.dashLine(&out, line, on, period);
+                continue;
+            }
+            try out.append(self.a, line);
+        }
+        return out.items;
+    }
+
+    fn dashLine(self: *GpuSurface, out: *std.ArrayList([]const rs.TilePoint), line: []const rs.TilePoint, on: f64, period: f64) !void {
+        var run = std.ArrayList(rs.TilePoint).empty;
+        var at: f64 = 0; // the position in the period
+        for (0..line.len -| 1) |i| {
+            const x0: f64 = @floatFromInt(line[i].x);
+            const y0: f64 = @floatFromInt(line[i].y);
+            const dx = @as(f64, @floatFromInt(line[i + 1].x)) - x0;
+            const dy = @as(f64, @floatFromInt(line[i + 1].y)) - y0;
+            const len = std.math.hypot(dx, dy);
+            if (len == 0) continue;
+            var d: f64 = 0;
+            while (d < len) {
+                const mark = at < on;
+                const step = @min((if (mark) on else period) - at, len - d);
+                if (mark) {
+                    if (run.items.len == 0) try run.append(self.a, lerp(x0, y0, dx, dy, d / len));
+                    try run.append(self.a, lerp(x0, y0, dx, dy, (d + step) / len));
+                }
+                d += step;
+                at += step;
+                if (mark and at >= on - 1e-6) {
+                    at = on;
+                    try out.append(self.a, try run.toOwnedSlice(self.a));
+                } else if (at >= period - 1e-6) at = 0;
+            }
+        }
+        if (run.items.len > 1) try out.append(self.a, try run.toOwnedSlice(self.a));
+    }
+
+    fn lerp(x: f64, y: f64, dx: f64, dy: f64, t: f64) rs.TilePoint {
+        return .{ .x = numcast.satInt(i32, @round(x + dx * t)), .y = numcast.satInt(i32, @round(y + dy * t)) };
     }
 
     /// A depth-contour value, placed at the midpoint of the longest visible
@@ -843,14 +915,10 @@ pub const GpuSurface = struct {
         const self = sp(ctx);
         const store = self.store orelse return;
         if (!resolve.visible(&self.cur, name, self.zoom, self.settings)) return;
-        // The style path gates INFORM01 information callouts behind
-        // show_inform_callouts (mariner.zig); the live Surface path bypasses the
-        // style, so mirror that toggle here (as vector.zig / pixel.zig do).
-        if (!self.settings.show_inform_callouts and std.mem.eql(u8, name, "INFORM01")) return;
+        if (!resolve.markVisible(name, self.settings)) return;
         var eff = name;
         if (danger_depth) |dd| {
-            const sc = self.eff_safety orelse self.settings.safety_contour;
-            eff = if (dd > sc) "DANGER02" else "DANGER01";
+            eff = if (dd > self.settings.safety_depth) "DANGER02" else "DANGER01";
         }
         const s = store.get(eff) orelse return;
         try self.emitSprite(.symbol, eff, s, at, rot_deg, scale, self.refDev(), rot_north);
@@ -1025,8 +1093,9 @@ pub const GpuSurface = struct {
         try drawText(ctx, try sndfrm.depthText(self.a, value_m, trailer, feet), style, at);
     }
 
-    fn drawText(ctx: *anyopaque, text: []const u8, style: *const rs.TextStyle, at: rs.TilePoint) rs.Error!void {
+    fn drawText(ctx: *anyopaque, readable: []const u8, style: *const rs.TextStyle, at: rs.TilePoint) rs.Error!void {
         const self = sp(ctx);
+        const text = rs.labelText(readable, style, "", self.settings.official_text);
         if (!resolve.visible(&self.cur, null, self.zoom, self.settings)) return;
         if (!resolve.textGroupVisible(style.group, self.settings)) return;
         if (self.fnt == null) return;
@@ -1128,6 +1197,8 @@ pub const GpuSurface = struct {
             .indices = try ci.toOwnedSlice(self.a),
             .ax = aw[0],
             .ay = aw[1],
+            .dy_mm = @floatCast(style.offset_y),
+            .column = dc.column(halign, valign, @floatCast(style.offset_x)),
             .bx0 = x0,
             .by0 = baseline - f.ascent * px,
             .bx1 = x0 + pen,
@@ -1711,7 +1782,7 @@ pub fn assembleLabels(arena: Allocator, scratch: Allocator, cands: []const Label
             try spool.addSymbol(scratch, sids.items.len, c.sym_priority, box);
             try sids.append(scratch, i);
         } else {
-            try pool.add(scratch, ids.items.len, c.group, c.cls, c.text, box);
+            try pool.addLine(scratch, ids.items.len, c.group, c.cls, c.text, box, .{ .x = ax, .y = ay, .dy_mm = c.dy_mm, .column = c.column });
             try ids.append(scratch, i);
         }
     }
@@ -1884,6 +1955,43 @@ test "gpu: geometry walked across tiles keeps each tile's world position" {
     try testing.expectApproxEqAbs(@as(f32, 3.25), max_x, 1e-4);
 }
 
+test "gpu: the see-through fills of two tiles meet at the border and do not overlap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, "");
+    const settings = resolve.Settings{};
+    // The fill of a tile goes 64 units past its border.
+    const lo = -tile.BUFFER;
+    const hi = tile.EXTENT + tile.BUFFER;
+    const ring = [_]rs.TilePoint{ .{ .x = lo, .y = lo }, .{ .x = hi, .y = lo }, .{ .x = hi, .y = hi }, .{ .x = lo, .y = hi } };
+    for ([_]struct { token: []const u8, overlap: bool }{
+        .{ .token = "TRFCF,0.75", .overlap = false },
+        .{ .token = "DEPVS", .overlap = true },
+    }) |case| {
+        var ends: [2][2]f32 = undefined;
+        for (0..2) |i| {
+            var gs = try GpuSurface.init(a, &colors, .day, &settings, 12.0);
+            defer gs.deinit();
+            const surf = gs.asSurface();
+            gs.setTile(12, @intCast(1237 + i), 1533);
+            try surf.beginFeature(&.{ .class = "TSEZNE" });
+            try surf.fillArea(case.token, &.{&ring}, null);
+            try surf.endFeature();
+            const scene = try gs.build(a);
+            try testing.expect(scene.vertices.len >= 4);
+            ends[i] = .{ 1, 0 };
+            for (scene.vertices) |v| ends[i] = .{ @min(ends[i][0], v.x), @max(ends[i][1], v.x) };
+        }
+        if (case.overlap) {
+            try testing.expect(ends[0][1] > ends[1][0]);
+        } else {
+            // The same float on the two sides, so no gap and no second layer.
+            try testing.expectEqual(ends[0][1], ends[1][0]);
+        }
+    }
+}
+
 test "gpu: ranges come out sorted by paint_key regardless of walk order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1920,6 +2028,40 @@ test "gpu: ranges come out sorted by paint_key regardless of walk order" {
     // The prio-3 fill draws first even though it was walked second.
     try testing.expectEqual(Kind.area, scene.ranges[0].kind);
     try testing.expectEqual(Kind.line, scene.ranges[scene.ranges.len - 1].kind);
+}
+
+test "gpu: a dashed line has its gaps in the scene" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, "");
+    const settings = resolve.Settings{};
+    var gs = try testSurface(a, &colors, &settings);
+    defer gs.deinit();
+    const surf = gs.asSurface();
+    // The width of a tile, 256 px or 67.7 mm, in two segments.
+    const line = [_]rs.TilePoint{ .{ .x = 0, .y = 0 }, .{ .x = 1000, .y = 0 }, .{ .x = 4096, .y = 0 } };
+    const lines = [_][]const rs.TilePoint{&line};
+    for ([_]rs.Dash{ .solid, .dashed, .dotted }, [_]usize{ 1, 13, 38 }, [_]f64{ 0, 3.6, 0.6 }, [_]f64{ 0, 5.4, 1.8 }) |dash, marks, on, period| {
+        try surf.beginFeature(&.{ .display_category = 0 });
+        try surf.strokeLine("CHBLK", 2.4, dash, &lines, null);
+        try surf.endFeature();
+        const got = gs.ops.items[gs.ops.items.len - 1].geom.stroke.lines;
+        try testing.expectEqual(marks, got.len);
+        if (dash == .solid) continue;
+        const units = 4096.0 / 256.0 * 96.0 / 25.4; // in one mm
+        for (got[0 .. marks - 1], 0..) |run, i| {
+            const from: f64 = @floatFromInt(run[0].x);
+            const to: f64 = @floatFromInt(run[run.len - 1].x);
+            try testing.expectApproxEqAbs(@as(f64, @floatFromInt(i)) * period * units, from, 1);
+            try testing.expectApproxEqAbs(on * units, to - from, 1);
+        }
+    }
+    // A line far out of the tile stays one line.
+    const far = [_]rs.TilePoint{ .{ .x = 0, .y = 0 }, .{ .x = 1 << 30, .y = 0 } };
+    try surf.beginFeature(&.{ .display_category = 0 });
+    try surf.strokeLine("CHBLK", 2.4, .dotted, &.{&far}, null);
+    try testing.expectEqual(@as(usize, 1), gs.ops.items[gs.ops.items.len - 1].geom.stroke.lines.len);
 }
 
 test "gpu: every index is in range and every range is non-empty" {
@@ -2296,6 +2438,33 @@ test "gpu: identical patterns dedupe to one cell, distinct ones do not merge" {
     try testing.expectEqual(@as(usize, 2), scene.ranges.len);
     try testing.expectEqual(@as(u32, 0), scene.ranges[0].pattern);
     try testing.expectEqual(@as(u32, 1), scene.ranges[1].pattern);
+}
+
+test "gpu: the shallow water pattern is between the water and a zone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, "");
+    for ([_]bool{ false, true }) |on| for ([_]f64{ 5, 10 }) |safety| {
+        const settings = resolve.Settings{ .shallow_pattern = on, .safety_contour = safety };
+        var gs = try testSurface(a, &colors, &settings);
+        var fake = FakeStore.make();
+        gs.store = .{ .ptr = &fake, .vtable = &FakeStore.vt };
+        const surf = gs.asSurface();
+        const meta = rs.FeatureMeta{ .class = "DEPARE", .display_priority = 3, .vg = 13030 };
+        const range = rs.DepthRange{ .d1 = 5, .d2 = 10 };
+        try surf.shallowPattern(&meta, range, &pat_rings);
+        try surf.beginFeature(&meta);
+        try surf.fillArea("DEPVS", &pat_rings, range);
+        try surf.endFeature();
+        const scene = try gs.build(a);
+        const shows = on and safety == 10; // 5 to 10 m is safe water for a contour of 5 m
+        try testing.expectEqual(@as(usize, if (shows) 2 else 1), scene.ranges.len);
+        try testing.expectEqual(Kind.area, scene.ranges[0].kind);
+        if (!shows) continue;
+        try testing.expectEqual(Kind.pattern, scene.ranges[1].kind);
+        try testing.expectEqual(paint.key(.pattern, 9, 0, false), scene.ranges[1].paint_key);
+    };
 }
 
 test "gpu: an unknown pattern name emits nothing rather than an untiled block" {

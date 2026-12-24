@@ -1,5 +1,5 @@
 const std = @import("std");
-const engine = @import("engine");
+const common = @import("common.zig");
 
 // Lean corpus scan: count features of one object class (optionally one
 // primitive) in a single cell, parse-only (no topology assembly), one line
@@ -8,22 +8,15 @@ const engine = @import("engine");
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 4) {
         std.debug.print("usage: tile57 objlcount <file.000> <objl> [prim]\n", .{});
-        return;
+        std.process.exit(2);
     }
     const path = args[2];
     const want_objl = std.fmt.parseInt(u16, args[3], 10) catch {
         std.debug.print("error: objl must be an integer\n", .{});
-        return;
+        std.process.exit(2);
     };
     const want_prim: ?u8 = if (args.len >= 5) (std.fmt.parseInt(u8, args[4], 10) catch null) else null;
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch {
-        std.debug.print("{s} READ_ERROR\n", .{path});
-        return;
-    };
-    var cell = engine.s57.parseCell(a, data) catch {
-        std.debug.print("{s} PARSE_ERROR\n", .{path});
-        return;
-    };
+    var cell = (common.openChart(io, a, std.Io.Dir.cwd(), path, true) catch |e| common.fail(path, e)).cell;
     defer cell.deinit();
     // objl 0 = histogram mode: emit every object class that appears as a POINT
     // (prim 1) in this cell, one line each. One corpus sweep then aggregates which

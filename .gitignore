@@ -13,6 +13,9 @@ cache.sqlite
 # Generated, machine-specific styles (absolute asset paths) — gen-style.sh
 /style/chart-*.json
 
+# The page of each check: tools/spec-page.tcl checks docs/static/conformance
+/docs/static/conformance/check/
+
 # Zig
 /.zig-cache/
 /zig-out/
@@ -60,3 +63,14 @@ bindings/js/tile57-engine.wasm
 .fm-cache/
 _site/
 docs/docs/img/gen/
+# The pictures of the conformance checks (tools/check-pictures.tcl)
+docs/static/conformance/shots/
+
+# The local IHO test data of the spec tests (docs/docs/guides/spec-tests.md)
+/spec-data/
+
+# The spec suite, a repository of its own (docs/docs/guides/spec-tests.md)
+/spec-suite
+
+# The parts of the site that scripts/docs-parts.sh keeps
+/.parts/

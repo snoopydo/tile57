@@ -8,6 +8,7 @@
 // they are done with, so a big batch stays flat in memory.
 
 import { BakePool } from "../bake-pool.mjs";
+import { lacking } from "./report.mjs";
 
 export class ChartImporter {
   /** `progress(done, total, label)` drives the data card's job row;
@@ -22,11 +23,12 @@ export class ChartImporter {
     this.dropSeq = 0;
   }
 
-  /** Import dropped File objects. Returns {added, failed, skipped}. */
+  /** Import dropped File objects. Returns {added, failed, warned, skipped}:
+   * `warned` names each chart that is in the library and lacks an update. */
   async loadFiles(files, { progress, onChart } = {}) {
-    if (this.loading) return { added: [], failed: ["still loading the previous drop"], skipped: 0 };
+    if (this.loading) return { added: [], failed: ["still loading the previous drop"], warned: [], skipped: 0 };
     this.loading = true;
-    const added = [], failed = [];
+    const added = [], failed = [], warned = [];
     let skipped = 0;
     const zipPaths = [];
     try {
@@ -127,8 +129,11 @@ export class ChartImporter {
           try {
             const res = await run(pool);
             if (!res) { failed.push(`${stem}: produced no archive`); continue; }
-            const entry = await this.store.register(stem, res.archive, res.info);
+            // The library keeps what the chart lacks with its info.
+            const lacks = lacking(res.report);
+            const entry = await this.store.register(stem, res.archive, { ...res.info, lacks });
             if (entry) { added.push(entry); onChart?.(entry); }
+            if (lacks) warned.push(`${stem}: ${lacks}`);
           } catch (e) {
             console.error(e);
             failed.push(`${stem}: ${e.message}`);
@@ -150,6 +155,6 @@ export class ChartImporter {
       await this.store.refreshUsage();
       this.loading = false;
     }
-    return { added, failed, skipped };
+    return { added, failed, warned, skipped };
   }
 }

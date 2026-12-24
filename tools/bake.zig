@@ -130,6 +130,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
     // a pick report that cannot read its caution note is worth less than the
     // few kilobytes.
     var want_aux = true;
+    // The S-57 feature links (LNAM, LNAM_REFS) in the tiles: off by default.
+    var feature_links = false;
 
     var f = Flags{ .args = args };
     while (f.next()) |arg| {
@@ -143,6 +145,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
             if (workers == 0) return usageErr("-j/--workers must be >= 1");
         } else if (std.mem.eql(u8, arg, "--no-aux")) {
             want_aux = false;
+        } else if (std.mem.eql(u8, arg, "--feature-links")) {
+            feature_links = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return usageErr("unknown flag");
         } else if (base == null) {
@@ -274,9 +278,9 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
             .paths = cell_paths.items,
         };
         const baked = if (zip_arc) |arc|
-            chart.bakeZipChartsToFiles(io, arc, cell_paths.items, out_paths.items, rules_dir, n_workers, null, &prog, onCell, want_aux)
+            chart.bakeZipChartsToFiles(io, arc, cell_paths.items, out_paths.items, rules_dir, n_workers, null, &prog, onCell, .{ .aux = want_aux, .feature_links = feature_links })
         else
-            chart.bakeChartsToFiles(io, cell_paths.items, out_paths.items, rules_dir, n_workers, null, &prog, onCell, want_aux);
+            chart.bakeChartsToFiles(io, cell_paths.items, out_paths.items, rules_dir, n_workers, null, &prog, onCell, .{ .aux = want_aux, .feature_links = feature_links });
         if (baked == 0) nothingBaked("no cells baked (no .000 with M_COVR found)");
 
         // bakeChartsToFiles reports a count, not which ones — a cell with no M_COVR
@@ -302,13 +306,13 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const [:0]const u8) !void {
     // partition to <out-dir>/partition.tpart — the sidecar a runtime open loads to skip the build.
     const src = (compose.ComposeSource.openFiles(io, a, archive_paths.items, null) catch |err| {
         std.debug.print("error: open compose source failed ({s})\n", .{@errorName(err)});
-        return;
-    }) orelse return usageErr("no coverage-carrying archives (nothing to compose)");
+        std.process.exit(1);
+    }) orelse nothingBaked("no archive to compose: none has coverage, or its producer withdrew each chart");
     defer src.deinit();
 
     const part_bytes = src.serializePartition(a) catch |err| {
         std.debug.print("error: partition serialization failed ({s})\n", .{@errorName(err)});
-        return;
+        std.process.exit(1);
     };
     const part_path = try std.fs.path.join(a, &.{ out_dir, "partition.tpart" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = part_path, .data = part_bytes });
@@ -432,13 +436,13 @@ fn bakeSheets(io: std.Io, a: std.mem.Allocator, sheets: []const []const u8, out_
     }
     const src = (compose.ComposeSource.openRasters(gpa, archives.items, null) catch |e| {
         std.debug.print("error: open raster compositor failed ({s})\n", .{@errorName(e)});
-        return;
+        std.process.exit(1);
     }) orelse return usageErr("no sheet carries a compilation scale and a border polygon");
     defer src.deinit();
 
     const part_bytes = src.serializePartition(a) catch |e| {
         std.debug.print("error: partition serialization failed ({s})\n", .{@errorName(e)});
-        return;
+        std.process.exit(1);
     };
     const part_path = try std.fs.path.join(a, &.{ out_dir, "partition.tpart" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = part_path, .data = part_bytes });

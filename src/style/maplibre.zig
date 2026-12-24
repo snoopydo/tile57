@@ -129,11 +129,10 @@ const FILL_SORT = .{ "-", .{ "*", .{ "coalesce", .{ "get", "display_priority" },
 // run must not also paint as a plain solid stroke here.
 const FILT_SOLID = .{ "==", .{ "coalesce", .{ "get", "dash" }, "solid" }, "solid" };
 const FILT_DASHED = .{ "==", .{ "get", "dash" }, "dashed" };
-const FILT_DOTTED = .{ "==", .{ "get", "dash" }, "dotted" };
 
 // The sheet is baked at the drawn scale (sprite.zig mln_drawn_scale), so the
 // engine SYMBOL_SCALE is the unit: a feature at that scale samples 1:1.
-const MLN_BAKE_SCALE: f64 = 0.02834627777338028;
+const MLN_BAKE_SCALE: f64 = @import("style.zig").linestyle_px_per_mm / 100.0;
 const ICON_SIZE = .{ "/", .{ "coalesce", .{ "get", "scale" }, 0.08 }, MLN_BAKE_SCALE };
 
 const VROW = .{ "match", .{ "coalesce", .{ "get", "valign" }, "middle" }, "top", "top", "bottom", "bottom", "center" };
@@ -257,15 +256,18 @@ pub const Options = struct {
 const SCtx = struct {
     fill_color: std.json.Value, // areas fill (SEABED01 depth shading)
     shallow: std.json.Value, // the SEABED01 shallow-water filter (DIAMOND1)
+    shallow_on: bool, // the mariner has the shallow-water pattern on
+    safety: std.json.Value, // the DEPARE03 safety contour filter
     line_color: std.json.Value,
     text_color: std.json.Value,
     halo: std.json.Value,
     contour_color: std.json.Value,
     sound_img: std.json.Value, // soundings icon-image (SNDFRM04 safety split)
-    point_img: std.json.Value, // point icon-image (OBSTRN/WRECKS danger swap + ctr:)
+    point_img: std.json.Value, // point icon-image (OBSTRN/WRECKS danger swap)
     contour_field: std.json.Value, // DEPCNT label text-field (SAFCON01 unit)
     text_field: std.json.Value, // label text-field (dredged depth unit)
     common: []const std.json.Value, // filters AND-ed onto every chart layer
+    danger_must_show: std.json.Value, // true for a danger that no gate may hide
     text_group: ?std.json.Value, // extra filter for text layers
     size_scale: f64, // §4 physical-scale multiplier for icon/line/text sizes (1.0 = verbatim)
     // The overscale (oscl) clauses' gate value (writeOsclClause): the injected
@@ -334,7 +336,7 @@ fn writeScaled(js: *Stringify, expr: anytype, scale: f64) !void {
     }
 }
 
-fn linePaint(js: *Stringify, line_color: std.json.Value, dash: ?[2]i64, scale: f64) !void {
+fn linePaint(js: *Stringify, line_color: std.json.Value, dash: ?[2]f64, scale: f64) !void {
     try js.beginObject();
     try js.objectField("line-color");
     try js.write(line_color);
@@ -446,7 +448,14 @@ fn applyBucket(js: *Stringify, base: anytype, has_base: bool, bkt: Bucket, s: *c
             try js.write("all");
         }
         if (has_base) try js.write(base);
-        if (has_clause) try writeScaminClause(js, bkt);
+        if (has_clause) {
+            // The SCAMIN does not hide a danger of an older tile (mariner.dangerMustShow).
+            try js.beginArray();
+            try js.write("any");
+            try writeScaminClause(js, bkt);
+            try js.write(s.danger_must_show);
+            try js.endArray();
+        }
         if (has_oscl) try writeOsclClause(js, s.oscl_gate, bkt.oscl == .at_scale);
         for (s.common) |c| try js.write(c);
         if (extra) |e| try js.write(e);
@@ -454,7 +463,7 @@ fn applyBucket(js: *Stringify, base: anytype, has_base: bool, bkt: Bucket, s: *c
     }
 }
 
-fn lineLayer(js: *Stringify, s: *const SCtx, sl: []const u8, name: []const u8, filt: anytype, dash: ?[2]i64, bkt: Bucket) !void {
+fn lineLayer(js: *Stringify, s: *const SCtx, sl: []const u8, name: []const u8, filt: anytype, dash: ?[2]f64, bkt: Bucket) !void {
     var buf: [96]u8 = undefined;
     const id = try std.fmt.bufPrint(&buf, "{s}-{s}{s}", .{ sl, name, bkt.suffix });
     try js.beginObject();
@@ -481,8 +490,32 @@ fn lineLayer(js: *Stringify, s: *const SCtx, sl: []const u8, name: []const u8, f
 // solid / dashed / dotted line layers for one source-layer (one SCAMIN bucket).
 fn lineLayers(js: *Stringify, s: *const SCtx, sl: []const u8, bkt: Bucket) !void {
     try lineLayer(js, s, sl, "solid", FILT_SOLID, null, bkt);
-    try lineLayer(js, s, sl, "dashed", FILT_DASHED, .{ 4, 3 }, bkt);
-    try lineLayer(js, s, sl, "dotted", FILT_DOTTED, .{ 1, 2 }, bkt);
+    // The wider pens first, so that a thin line stays on top.
+    inline for (.{ 128, 96, 64, 32 }) |pen| try dashLayer(js, s, sl, "dashed", .{ 3.6, 1.8 }, pen, bkt);
+    try dashLayer(js, s, sl, "long_dashed", .{ 6, 2 }, 32, bkt);
+    inline for (.{ 64, 32 }) |pen| try dashLayer(js, s, sl, "dotted", .{ 0.6, 1.2 }, pen, bkt);
+}
+
+/// The lines of one dash kind (render.surface.Dash) and one pen width of the
+/// rules, in 0.01 mm. `mm` has the lengths of the mark and of the gap, which are
+/// the same for each pen. A line-dasharray counts in line widths and takes no
+/// value of the feature, so each pen has a layer. The widest and the thinnest
+/// pen of a kind also have the widths outside the range of the rules.
+fn dashLayer(js: *Stringify, s: *const SCtx, sl: []const u8, comptime kind: []const u8, mm: [2]f64, comptime pen: comptime_int, bkt: Bucket) !void {
+    const px = @import("style.zig").linestyle_px_per_mm / 100.0; // px in 0.01 mm
+    const top = comptime if (std.mem.eql(u8, kind, "dashed")) 128 else if (std.mem.eql(u8, kind, "dotted")) 64 else 32;
+    const width = .{ "coalesce", .{ "get", "width_px" }, 1 };
+    const lo = if (pen == 32) 0 else (pen - 16) * px;
+    const hi = if (pen == top) 1e6 else (pen + 16) * px;
+    const name = if (pen == 32) kind else std.fmt.comptimePrint("{s}-{d}", .{ kind, pen });
+    const w = @as(f64, pen) / 100.0;
+    const dash = [2]f64{ round3(mm[0] / w), round3(mm[1] / w) };
+    const filt = .{ "all", .{ "==", .{ "get", "dash" }, kind }, .{ ">=", width, round3(lo) }, .{ "<", width, round3(hi) } };
+    try lineLayer(js, s, sl, name, filt, dash, bkt);
+}
+
+fn round3(v: f64) f64 {
+    return @round(v * 1000) / 1000;
 }
 
 fn pointLayout(js: *Stringify, alignment: []const u8, icon: std.json.Value, scale: f64) !void {
@@ -721,11 +754,17 @@ fn patternLayer(js: *Stringify, s: *const SCtx, sl: []const u8, bkt: Bucket) !vo
 // `areas`. The bake leaves DIAMOND1 out of the tiles, because it follows the
 // safety contour of the mariner: this layer evaluates the rule from drval1
 // and drval2, as the depth colours do. The filter is
-// mariner.seabedShallowFilter, the twin of resolve.seabedShallow.
+// mariner.seabedShallowFilter, the twin of resolve.seabedShallow. The switch
+// of the mariner sets only the visibility, so the style has the same layers.
 fn shallowPatternLayer(js: *Stringify, s: *const SCtx, bkt: Bucket) !void {
     var buf: [96]u8 = undefined;
     try js.beginObject();
     try layerHead(js, try std.fmt.bufPrint(&buf, "depth-shallow-pattern{s}", .{bkt.suffix}), "fill", "areas");
+    try js.objectField("layout");
+    try js.beginObject();
+    try js.objectField("visibility");
+    try js.write(if (s.shallow_on) "visible" else "none");
+    try js.endObject();
     try js.objectField("paint");
     try js.beginObject();
     try js.objectField("fill-pattern");
@@ -932,8 +971,8 @@ fn contourLabelLayer(js: *Stringify, s: *const SCtx, sl: []const u8, bkt: Bucket
 // on top — and DANGER01/02 have an OPAQUE interior, so those digits must be
 // emitted ABOVE the danger markers or the oval hides them. Spot soundings sit
 // below the markers, where they belong.
-const FILT_SPOT_SND = .{ "==", .{ "coalesce", .{ "get", "class" }, "SOUNDG" }, "SOUNDG" };
-const FILT_DANGER_SND = .{ "!=", .{ "coalesce", .{ "get", "class" }, "SOUNDG" }, "SOUNDG" };
+const FILT_SPOT_SND = .{ "in", .{ "coalesce", .{ "get", "class" }, "SOUNDG" }, .{ "literal", mariner.SOUNDING_CLASSES } };
+const FILT_DANGER_SND = .{ "!", FILT_SPOT_SND };
 
 fn soundingsLayer(js: *Stringify, s: *const SCtx, bkt: Bucket, id: []const u8, filt: anytype) !void {
     try js.beginObject();
@@ -953,6 +992,14 @@ fn soundingsLayer(js: *Stringify, s: *const SCtx, bkt: Bucket, id: []const u8, f
     try js.write(true);
     try js.endObject();
     try js.endObject();
+}
+
+/// The color for no data when the color table has no usable NODTA: the value of
+/// the S-101 color profile for the scheme, so a night display stays dark.
+fn noDataFallback(scheme: []const u8) []const u8 {
+    if (std.mem.eql(u8, scheme, "night")) return "#171e21";
+    if (std.mem.eql(u8, scheme, "dusk")) return "#404d53";
+    return "#93aebb";
 }
 
 /// Emit a MapLibre style.json for `opts.scheme`. Returns allocator-owned bytes.
@@ -977,7 +1024,10 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     // glyphs are available, so a sprite-only bundle still renders (a missing
     // glyph source otherwise aborts the whole style load in MapLibre).
     const glyphs_on = opts.glyphs != null;
-    const sea = if (palette.get("DEPDW")) |v| v.string else "#93aebb";
+    // The ground under the chart is NODTA, as in the pixel outputs. A map shows
+    // it where no depth area and no land area is. A depth color there reads as
+    // a depth that no chart gives.
+    const no_data = mariner.token(&palette, "NODTA", noDataFallback(opts.scheme));
 
     // The SINGLE band-independent SCAMIN gate that rides every merged source-layer (one
     // per render family). Exactly one mode, no per-value bucket layers:
@@ -1028,6 +1078,8 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     const s = SCtx{
         .fill_color = try mariner.areasFillColor(b, &palette, &m),
         .shallow = try mariner.seabedShallowFilter(b, &m),
+        .shallow_on = mariner.shallowPatternOn(&m),
+        .safety = try mariner.safetyEdgeFilter(b, &m),
         .line_color = try mariner.lineColor(b, &palette),
         .text_color = try mariner.textColor(b, m.scheme, &palette),
         .halo = mariner.textHaloColor(b, m.scheme),
@@ -1037,6 +1089,7 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
         .contour_field = try mariner.contourLabelField(b, &m),
         .text_field = try mariner.labelTextField(b, &m),
         .common = try mariner.commonChartFilters(ba, &m, opts.enabled_bands, opts.now_unix),
+        .danger_must_show = try mariner.dangerMustShow(b, &m),
         .text_group = try mariner.textGroupFilter(b, &m),
         .size_scale = opts.size_scale,
         // Overscale gate mode follows the SCAMIN gating mode: the filter-gate
@@ -1100,7 +1153,7 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     try js.objectField("layers");
     try js.beginArray();
 
-    // 1. background
+    // 1. background: the color for no data
     try js.beginObject();
     try js.objectField("id");
     try js.write("background");
@@ -1109,7 +1162,7 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     try js.objectField("paint");
     try js.beginObject();
     try js.objectField("background-color");
-    try js.write(sea);
+    try js.write(no_data);
     try js.endObject();
     try js.endObject();
 
@@ -1140,6 +1193,16 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     // so there is NO sector_lines source-layer to draw.
     for (scamin_buckets) |bkt| try lineLayers(js, &s, "lines", bkt);
 
+    // The stripes over a chart that its producer withdrew. The layer has no gate, so
+    // no setting of the mariner hides it.
+    try js.beginObject();
+    try layerHead(js, "cancelled-chart", "line", "lines");
+    try js.objectField("filter");
+    try js.write(.{ "has", "cancelled" });
+    try js.objectField("paint");
+    try linePaint(js, s.line_color, null, s.size_scale);
+    try js.endObject();
+
     // 4b. complex (symbolised) linestyles: the tiles carry each run UN-tessellated,
     // tagged ls_style + color_token + width_px (scene.zig storeComplexRun), in a
     // source-layer of its own style, so lines-solid never sees them. One dasharray line layer
@@ -1148,6 +1211,15 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     // (the OpenCPN plugin re-walks the same runs natively via replay.zig).
     if (ls_parsed) |lsv| {
         for (scamin_buckets) |bkt| try linestyleLayers(js, &s, lsv, bkt, sprite_on);
+    }
+
+    // 4c. the safety contour (S-101 DEPARE03, priority 24): the tiles have each
+    // depth area edge with its range, and the filter shows those of the
+    // mariner's safety contour. Above the lines, under the point symbols.
+    for (scamin_buckets) |bkt| {
+        try lineLayer(js, &s, "safety_contour", "solid", .{ "all", s.safety, FILT_SOLID }, null, bkt);
+        // The rules draw the safety contour with one pen, of 0.64 mm.
+        try lineLayer(js, &s, "safety_contour", "dashed", .{ "all", s.safety, FILT_DASHED }, .{ 3.6 / 0.64, 1.8 / 0.64 }, bkt);
     }
 
     // 5. point symbols + soundings (sprite required) over the merged `point_symbols`
@@ -1198,8 +1270,15 @@ pub fn json(alloc: std.mem.Allocator, opts: Options) ![]u8 {
         try js.write(g);
     }
     if (opts.sprite) |sp| {
+        // Two sheets: the symbols (the default sheet, bare S-101 IDs) and the
+        // area fill patterns (the sheet "pat", at SPRITE-pat). MapLibre names
+        // an image of the sheet "pat" as "pat:ID", so a pattern and a symbol
+        // with the same S-101 ID do not collide.
         try js.objectField("sprite");
-        try js.write(sp);
+        try js.beginArray();
+        try js.write(.{ .id = "default", .url = sp });
+        try js.write(.{ .id = "pat", .url = try std.fmt.allocPrint(ba, "{s}-pat", .{sp}) });
+        try js.endArray();
     }
     // Carry the analysed linestyles in the style itself, so a mariner rebuild from this
     // style-as-template (buildFromTemplateScamin) re-emits the ls_style decoration layers.
@@ -1278,9 +1357,18 @@ pub fn buildFromTemplateScamin(
     };
     if (parsed.value == .object) {
         const root = parsed.value.object;
-        if (root.get("sprite")) |v| {
-            if (v == .string) opts.sprite = v.string;
-        }
+        if (root.get("sprite")) |v| switch (v) {
+            .string => |u| opts.sprite = u,
+            // The array form: the default sheet is the base (the pattern sheet
+            // is the base + "-pat").
+            .array => |arr| for (arr.items) |e| {
+                if (e != .object) continue;
+                const id = e.object.get("id") orelse continue;
+                const url = e.object.get("url") orelse continue;
+                if (id == .string and url == .string and std.mem.eql(u8, id.string, "default")) opts.sprite = url.string;
+            },
+            else => {},
+        };
         if (root.get("glyphs")) |v| {
             if (v == .string) opts.glyphs = v.string;
         }
@@ -1488,7 +1576,7 @@ pub fn diff(alloc: std.mem.Allocator, old_json: []const u8, new_json: []const u8
 
 test "json: valid JSON, expected layers, palette-resolved colour" {
     const ct =
-        \\{"day":{"DEPDW":"#c9edff","CHGRD":"#4c5b63","CHBLK":"#000000"},"dusk":{},"night":{"DEPDW":"#0a141e"}}
+        \\{"day":{"DEPDW":"#c9edff","NODTA":"#93aebb","CHGRD":"#4c5b63","CHBLK":"#000000"},"dusk":{},"night":{"DEPDW":"#0a141e"}}
     ;
     const out = try json(std.testing.allocator, .{
         .scheme = "day",
@@ -1504,10 +1592,79 @@ test "json: valid JSON, expected layers, palette-resolved colour" {
     const layers = parsed.value.object.get("layers").?.array;
     try std.testing.expect(layers.items.len > 15);
     try std.testing.expectEqualStrings("background", layers.items[0].object.get("id").?.string);
-    try std.testing.expectEqualStrings("#c9edff", layers.items[0].object.get("paint").?.object.get("background-color").?.string);
+    try std.testing.expectEqualStrings("#93aebb", layers.items[0].object.get("paint").?.object.get("background-color").?.string);
     try std.testing.expect(parsed.value.object.get("sprite") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"fill-areas\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "#c9edff") != null);
+    // The stripes of a cancelled chart have one test, and no setting is in it.
+    for (layers.items) |l| {
+        if (!std.mem.eql(u8, l.object.get("id").?.string, "cancelled-chart")) continue;
+        const filter = l.object.get("filter").?.array.items;
+        try std.testing.expectEqual(2, filter.len);
+        try std.testing.expectEqualStrings("cancelled", filter[1].string);
+        break;
+    } else return error.NoCancelledLayer;
+}
+
+fn expectBackground(style_json: []const u8, color: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, style_json, .{});
+    defer parsed.deinit();
+    const layer = parsed.value.object.get("layers").?.array.items[0].object;
+    try std.testing.expectEqualStrings("background", layer.get("type").?.string);
+    try std.testing.expectEqualStrings(color, layer.get("paint").?.object.get("background-color").?.string);
+}
+
+test "json: ground with no depth area has the no-data color of each palette" {
+    const a = std.testing.allocator;
+    // The colors differ from the real tables, so a fixed value in the code fails.
+    const ct =
+        \\{"day":{"DEPDW":"#010101","NODTA":"#020202"},"dusk":{"DEPDW":"#030303","NODTA":"#040404"},"night":{"DEPDW":"#050505","NODTA":"#060606"}}
+    ;
+    const cases = [_]struct { mariner.Scheme, []const u8, []const u8 }{
+        .{ .day, "day", "#020202" },
+        .{ .dusk, "dusk", "#040404" },
+        .{ .night, "night", "#060606" },
+    };
+    for (cases) |case| {
+        const direct = try json(a, .{ .scheme = case[1], .colortables_json = ct });
+        defer a.free(direct);
+        try expectBackground(direct, case[2]);
+        // The template is the day style, as in the bindings.
+        const built = try buildFromTemplate(a, cs_template, &.{ .scheme = case[0] }, ct, null, 1700000000);
+        defer a.free(built);
+        try expectBackground(built, case[2]);
+    }
+
+    // A change of the palette at run time changes the background too.
+    const day = try buildFromTemplate(a, cs_template, &.{ .scheme = .day }, ct, null, 1700000000);
+    defer a.free(day);
+    const night = try buildFromTemplate(a, cs_template, &.{ .scheme = .night }, ct, null, 1700000000);
+    defer a.free(night);
+    const ops = try diff(a, day, night);
+    defer a.free(ops);
+    try std.testing.expect(std.mem.indexOf(u8, ops,
+        \\{"op":"setPaintProperty","layer":"background","property":"background-color","value":"#060606"}
+    ) != null);
+}
+
+test "json: a color table with no usable NODTA gets the no-data color of the scheme" {
+    const a = std.testing.allocator;
+    const tables = [_][]const u8{
+        \\{"day":{},"dusk":{},"night":{}}
+        ,
+        \\{"day":{"NODTA":5},"dusk":{"NODTA":5},"night":{"NODTA":5}}
+        ,
+    };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "day", "#93aebb" },
+        .{ "dusk", "#404d53" },
+        .{ "night", "#171e21" },
+    };
+    for (tables) |ct| for (cases) |case| {
+        const out = try json(a, .{ .scheme = case[0], .colortables_json = ct });
+        defer a.free(out);
+        try expectBackground(out, case[1]);
+    };
 }
 
 test "json: ignore_scamin drops SCAMIN gating (no buckets, no zoom-gate)" {
@@ -1636,11 +1793,77 @@ test "json: the soundings switch drives the soundings layers' visibility" {
     defer a.free(auto_off);
     try std.testing.expect(std.mem.indexOf(u8, auto_off, "\"visibility\":\"none\"") != null);
 
-    m = mariner.Settings{ .show_soundings = true, .display_other = false };
+    // The shallow water pattern is on too, because its layer has a switch.
+    m = mariner.Settings{ .show_soundings = true, .display_other = false, .shallow_pattern = true };
     base.mariner = m;
     const on = try json(a, base);
     defer a.free(on);
     try std.testing.expect(std.mem.indexOf(u8, on, "\"visibility\":\"none\"") == null);
+
+    // Without it, only the layer of the pattern is hidden.
+    m.shallow_pattern = false;
+    base.mariner = m;
+    const no_pattern = try json(a, base);
+    defer a.free(no_pattern);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, no_pattern, "\"visibility\":\"none\""));
+    try std.testing.expect(std.mem.indexOf(u8, no_pattern, "\"id\":\"depth-shallow-pattern\",\"type\":\"fill\",\"source\":\"chart\",\"source-layer\":\"areas\",\"layout\":{\"visibility\":\"none\"}") != null);
+}
+
+test "json: a dash and a dot keep their length in mm for each pen" {
+    const a = std.testing.allocator;
+    const out = try json(a, .{ .scheme = "day", .colortables_json = cs_ct });
+    defer a.free(out);
+    const doc = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer doc.deinit();
+    const Pen = struct { mm: f64, on: f64, off: f64, dash: []const u8 };
+    const pens = [_]Pen{
+        .{ .mm = 0.32, .on = 3.6, .off = 1.8, .dash = "dashed" },
+        .{ .mm = 0.64, .on = 3.6, .off = 1.8, .dash = "dashed" },
+        .{ .mm = 0.96, .on = 3.6, .off = 1.8, .dash = "dashed" },
+        .{ .mm = 1.28, .on = 3.6, .off = 1.8, .dash = "dashed" },
+        .{ .mm = 0.32, .on = 0.6, .off = 1.2, .dash = "dotted" },
+        .{ .mm = 0.64, .on = 0.6, .off = 1.2, .dash = "dotted" },
+        .{ .mm = 0.32, .on = 6, .off = 2, .dash = "long_dashed" },
+    };
+    for (pens) |pen| {
+        var layers: usize = 0;
+        for (doc.value.object.get("layers").?.array.items) |l| {
+            const lo = l.object;
+            if (!std.mem.startsWith(u8, lo.get("id").?.string, "lines-")) continue;
+            const array = lo.get("paint").?.object.get("line-dasharray") orelse continue;
+            // ["all", ["==", ["get","dash"], KIND], [">=", W, LO], ["<", W, HI]], and the clauses of the mariner.
+            var f = lo.get("filter").?.array.items;
+            if (f[1].array.items[0].string.len == 3) f = f[1].array.items; // a nested "all"
+            if (!std.mem.eql(u8, f[1].array.items[2].string, pen.dash)) continue;
+            const w = pen.mm * 96 / 25.4;
+            if (w < jsonNumV(f[2].array.items[2]).? or w >= jsonNumV(f[3].array.items[2]).?) continue;
+            layers += 1;
+            try std.testing.expectApproxEqAbs(pen.on, jsonNumV(array.array.items[0]).? * pen.mm, 1e-3);
+            try std.testing.expectApproxEqAbs(pen.off, jsonNumV(array.array.items[1]).? * pen.mm, 1e-3);
+        }
+        try std.testing.expectEqual(@as(usize, 1), layers);
+    }
+}
+
+test "json: a sounding of a native S-101 chart is in the layer of the spot soundings" {
+    // A tile of a native chart has the S-101 class name on the feature. The
+    // danger layer draws above the danger symbols, so a spot sounding there
+    // hides them.
+    const a = std.testing.allocator;
+    const m = mariner.Settings{ .show_soundings = true, .display_other = false };
+    const out = try json(a, .{
+        .scheme = "day",
+        .colortables_json =
+        \\{"day":{"DEPDW":"#c9edff"},"dusk":{},"night":{}}
+        ,
+        .sprite = "sprite",
+        .mariner = m,
+    });
+    defer a.free(out);
+    const spot = "[\"in\",[\"coalesce\",[\"get\",\"class\"],\"SOUNDG\"],[\"literal\",[\"SOUNDG\",\"Sounding\"]]]";
+    const layer = "\"type\":\"symbol\",\"source\":\"chart\",\"source-layer\":\"soundings\",\"filter\":[\"all\",";
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":\"soundings\"," ++ layer ++ spot) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":\"danger_soundings\"," ++ layer ++ "[\"!\"," ++ spot ++ "]") != null);
 }
 
 test "json: size_scale wraps icon/line/text sizes in a multiplier" {
@@ -1688,8 +1911,7 @@ test "buildFromTemplate: defaults bake SEABED fill + category/M_QUAL filter (sin
     const out = try buildFromTemplate(a, cs_template, &m, cs_ct, null, 1700000000);
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "DEPMD") != null); // SEABED01 band
-    // Category filter reads the v3 precomputes: iso (ISODGR01) + mq (M_QUAL) ints.
-    try std.testing.expect(std.mem.indexOf(u8, out, "[\"get\",\"iso\"]") != null);
+    // Category filter reads the v3 precompute mq (M_QUAL), an int.
     try std.testing.expect(std.mem.indexOf(u8, out, "[\"get\",\"mq\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "[\"get\",\"display_category\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "10.0") != null); // float depth edges
@@ -1774,6 +1996,25 @@ test "buildFromTemplate: a language preference reads that language's twin" {
     try std.testing.expect(izho < ift);
 }
 
+test "buildFromTemplate: official_text reads the official twin before its text" {
+    const a = std.testing.allocator;
+    const field = struct {
+        fn at(out: []const u8, comptime name: []const u8) ?usize {
+            return std.mem.indexOf(u8, out, "[\"get\",\"" ++ name ++ "\"]");
+        }
+    }.at;
+    const off = try buildFromTemplate(a, cs_template, &.{}, cs_ct, null, 1700000000);
+    defer a.free(off);
+    try std.testing.expect(std.mem.indexOf(u8, off, "text_official") == null);
+    const on = try buildFromTemplate(a, cs_template, &.{ .official_text = true, .preferred_language = "zho" }, cs_ct, null, 1700000000);
+    defer a.free(on);
+    try std.testing.expect(field(on, "text_official_zho").? < field(on, "text_zho").?);
+    try std.testing.expect(field(on, "text_zho").? < field(on, "text_official_und").?);
+    try std.testing.expect(field(on, "text_official_und").? < field(on, "text_und").?);
+    try std.testing.expect(field(on, "text_und").? < field(on, "text_official").?);
+    try std.testing.expect(field(on, "text_official").? < field(on, "text").?);
+}
+
 test "buildFromTemplate: enabled bands add a band filter" {
     const a = std.testing.allocator;
     const m = mariner.Settings{};
@@ -1783,7 +2024,7 @@ test "buildFromTemplate: enabled bands add a band filter" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"band\"") != null);
 }
 
-test "buildFromTemplate: date resolution (pinned + today + off)" {
+test "buildFromTemplate: date resolution (pinned + today + none + off)" {
     const a = std.testing.allocator;
     const m1 = mariner.Settings{ .date_view = "20240115" };
     const o1 = try buildFromTemplate(a, cs_template, &m1, cs_ct, null, 1700000000);
@@ -1791,12 +2032,26 @@ test "buildFromTemplate: date resolution (pinned + today + off)" {
     try std.testing.expect(std.mem.indexOf(u8, o1, "20240115") != null);
     try std.testing.expect(std.mem.indexOf(u8, o1, "0115") != null);
 
-    const m2 = mariner.Settings{};
+    const m2 = mariner.Settings{ .date_view = "today" };
     const o2 = try buildFromTemplate(a, cs_template, &m2, cs_ct, null, 1700000000);
     defer a.free(o2);
     try std.testing.expect(std.mem.indexOf(u8, o2, "20231114") != null);
 
-    const m3 = mariner.Settings{ .date_dependent = false };
+    // With no viewing date, no filter hides an object by its dates, and no
+    // filter hides the date mark. A text that is no date is no viewing date.
+    for ([_][]const u8{ "", "2024-1-1" }) |view| {
+        const m0 = mariner.Settings{ .date_view = view };
+        const o0 = try buildFromTemplate(a, cs_template, &m0, cs_ct, null, 1700000000);
+        defer a.free(o0);
+        try std.testing.expect(std.mem.indexOf(u8, o0, "date_recurring") == null);
+        try std.testing.expect(std.mem.indexOf(u8, o0, "[\"!=\",[\"coalesce\",[\"get\",\"symbol_name\"],\"\"],\"CHDATD01\"]") == null);
+    }
+
+    const unmarked = try buildFromTemplate(a, cs_template, &.{ .highlight_date_dependent = false }, cs_ct, null, 1700000000);
+    defer a.free(unmarked);
+    try std.testing.expect(std.mem.indexOf(u8, unmarked, "[\"!=\",[\"coalesce\",[\"get\",\"symbol_name\"],\"\"],\"CHDATD01\"]") != null);
+
+    const m3 = mariner.Settings{ .date_dependent = false, .date_view = "20240115" };
     const o3 = try buildFromTemplate(a, cs_template, &m3, cs_ct, null, 1700000000);
     defer a.free(o3);
     try std.testing.expect(std.mem.indexOf(u8, o3, "date_recurring") == null);
@@ -1810,7 +2065,8 @@ test "buildFromTemplate: viewing-group deny-list filter gates by vg" {
     const m = mariner.Settings{ .viewing_groups_off = &off };
     const out = try buildFromTemplate(a, cs_template, &m, cs_ct, null, 1700000000);
     defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"vg\"") != null);
+    const gate = "[\"has\",\"vg\"]";
+    try std.testing.expect(std.mem.indexOf(u8, out, gate) != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "26070") != null);
     // The filter is a deny-list: ["!",["in",...]] so the off groups are EXCLUDED.
     try std.testing.expect(std.mem.indexOf(u8, out, "\"in\"") != null);
@@ -1818,13 +2074,13 @@ test "buildFromTemplate: viewing-group deny-list filter gates by vg" {
     const m2 = mariner.Settings{};
     const o2 = try buildFromTemplate(a, cs_template, &m2, cs_ct, null, 1700000000);
     defer a.free(o2);
-    try std.testing.expect(std.mem.indexOf(u8, o2, "\"vg\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, o2, gate) == null);
     // empty off-set -> also no filter (show all).
     const empty = [_]i32{};
     const m3 = mariner.Settings{ .viewing_groups_off = &empty };
     const o3 = try buildFromTemplate(a, cs_template, &m3, cs_ct, null, 1700000000);
     defer a.free(o3);
-    try std.testing.expect(std.mem.indexOf(u8, o3, "\"vg\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, o3, gate) == null);
 }
 
 test "buildFromTemplateScamin: a manifest no longer buckets — the merged zoom-gate rides every layer" {
@@ -2235,6 +2491,20 @@ test "json: tile57/3 linestyle layers read per-style source-layers, constant ico
     try std.testing.expect(std.mem.indexOf(u8, out, "\"symbol-spacing\":64") != null);
     // The base line layers keep the plain `lines` source-layer.
     try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":\"lines-solid\",\"type\":\"line\",\"source\":\"chart\",\"source-layer\":\"lines\"") != null);
+}
+
+test "json: the safety contour layers show the edges of the live safety contour" {
+    const a = std.testing.allocator;
+    const out = try json(a, .{ .scheme = "day", .colortables_json = "{\"day\":{\"DEPSC\":\"#4c5b63\"}}", .mariner = .{ .safety_contour = 7.5 } });
+    defer a.free(out);
+    const filter =
+        \\["any",["==",["get","valdco"],7.5],["all",["<",["coalesce",["get","safety_lo"],-1000000],7.5],[">=",["coalesce",["get","safety_hi"],-1000000],7.5]]]
+    ;
+    // One solid layer and one dashed layer, each with the test.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, filter));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"source-layer\":\"safety_contour\""));
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":\"safety_contour-solid\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":\"safety_contour-dashed\"") != null);
 }
 
 test "diff: a style nested too deep -> rebuild" {

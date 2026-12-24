@@ -239,7 +239,7 @@ pub const AsciiSurface = struct {
 
     fn beginFeature(ctx: *anyopaque, meta: *const rs.FeatureMeta) rs.Error!void {
         const self = sp(ctx);
-        self.cur = meta.*;
+        self.cur = resolve.liveMeta(meta, self.settings);
         // Category / viewing-group / SCAMIN gates apply per feature, exactly
         // like the pixel surface.
         self.cur_visible = resolve.visible(meta, null, self.zoom, self.settings) and
@@ -345,7 +345,7 @@ pub const AsciiSurface = struct {
         // The label in the mariner's language. The scene fills style.national
         // and replay reads it back from the tile, so both paths arrive here
         // the same way.
-        const shown = rs.nationalFor(style.national, self.settings.preferred_language) orelse text;
+        const shown = rs.labelText(text, style, self.settings.preferred_language, self.settings.official_text);
         // First word only: a text grid earns its keep with placement, not prose.
         const word = shown[0 .. std.mem.indexOfScalar(u8, shown, ' ') orelse shown.len];
         if (word.len == 0) return;
@@ -418,7 +418,7 @@ pub const AsciiSurface = struct {
     }
 
     /// Bresenham over character cells, one segment at a time. Dashed lines
-    /// skip alternating pairs of cells — the [4,3] px pattern's grid cousin.
+    /// skip alternating pairs of cells. A cell is too coarse for the lengths in mm.
     fn paintStroke(self: *AsciiSurface, grid: []Cell, lines: []const []const Pt, dash: rs.Dash, color: ?u8) void {
         for (lines) |line| {
             for (0..line.len -| 1) |i| {

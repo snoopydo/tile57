@@ -22,6 +22,8 @@ const resolve = @import("resolve.zig");
 const cv = @import("canvas.zig");
 const raster = @import("raster.zig");
 const png = @import("tiles").png;
+const tile = @import("tiles").tile;
+const seethrough = @import("seethrough.zig");
 const sym = @import("symbols.zig");
 const sndfrm = @import("sndfrm.zig");
 const dc = @import("declutter.zig");
@@ -33,11 +35,6 @@ const cb_canvas = @import("cb_canvas.zig");
 /// visible, never silent.
 const FALLBACK = cv.Color{ .r = 255, .g = 0, .b = 255 };
 
-/// The MapLibre style's dashed pattern (line-dasharray [4,3], in line-width
-/// units) — mirrored so the two paths dash alike.
-const DASH_ON = 4.0;
-const DASH_OFF = 3.0;
-
 const OpKind = union(enum) {
     fill: struct { rings: []const []const cv.Point, color: cv.Color, rule: cv.FillRule = .nonzero },
     pattern: struct { rings: []const []const cv.Point, cell: *const cv.Pattern },
@@ -45,7 +42,7 @@ const OpKind = union(enum) {
     /// A shaped label (outlines for raster + the glyph run for text-object
     /// canvases). `bbox` [minx,miny,maxx,maxy] and `group` (the S-52 text group)
     /// feed the collision pass.
-    text: struct { run: cv.GlyphRun, bbox: [4]f32, group: i64, class: []const u8 },
+    text: struct { run: cv.GlyphRun, bbox: [4]f32, group: i64, class: []const u8, line: dc.Line },
 };
 
 /// Paint class. This is a TAG, not a sort key — the ONE thing it still orders
@@ -116,6 +113,25 @@ fn orderLt(radar: bool, l: Op, r: Op) bool {
     return l.seq < r.seq; // equal key: emission order (SENC sequence)
 }
 
+/// The bytes of a binary PPM: a header of text, then R, G, and B of each
+/// pixel of `rgba`, row by row.
+fn encodePpm(a: Allocator, rgba: []const u8, w: u32, h: u32) Allocator.Error![]u8 {
+    var buf: [40]u8 = undefined;
+    const head = std.fmt.bufPrint(&buf, "P6\n{d} {d}\n255\n", .{ w, h }) catch unreachable;
+    const n = rgba.len / 4;
+    const out = try a.alloc(u8, head.len + 3 * n);
+    @memcpy(out[0..head.len], head);
+    const rgb = out[head.len..];
+    for (0..n) |i| rgb[3 * i ..][0..3].* = rgba[4 * i ..][0..3].*;
+    return out;
+}
+
+test "ppm: the header, and the colours with no alpha" {
+    const got = try encodePpm(std.testing.allocator, &.{ 1, 2, 3, 255, 250, 251, 252, 255 }, 2, 1);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, "P6\n2 1\n255\n\x01\x02\x03\xfa\xfb\xfc", got);
+}
+
 const Op = struct {
     layer: OpLayer,
     prio: i64,
@@ -124,7 +140,10 @@ const Op = struct {
     kind: OpKind,
 };
 
-pub const Output = enum { png, pdf, callback };
+/// `ppm` is the raw picture for a host in the same process: a binary PPM
+/// (P6), with no compression to do and undo. A view is opaque, so the three
+/// colours are the whole pixel.
+pub const Output = enum { png, ppm, pdf, callback };
 
 /// A selection HIGHLIGHT overlay painted ON TOP of the finished chart raster —
 /// the `explore --tui` live cell map sets it so the SELECTED feature stands out
@@ -163,7 +182,16 @@ pub const PixelSurface = struct {
     h_px: u32,
     px_per_tile: f32,
     scale: f32,
+    /// How many times wider than px_per_tile the view draws each tile
+    /// (setStretch).
+    stretch: f32 = 1,
+    /// How many times wider than at its own zoom the view draws each tile: the
+    /// fraction of the zoom, from 0.71 to 1.41. It is in px_per_tile.
+    zoom_stretch: f64 = 1,
     origin: cv.Point = .{ .x = 0, .y = 0 },
+    /// The first origin of the scene. The borders of the tiles count from it.
+    first_origin: cv.Point = .{ .x = 0, .y = 0 },
+    has_origin: bool = false,
     /// Catalogue symbol geometry (null = symbols/soundings are skipped —
     /// fills/lines-only render). Wired from the sprite module's nanosvg-backed
     /// store, or a test fake.
@@ -180,6 +208,9 @@ pub const PixelSurface = struct {
     /// Optional selection highlight painted over the finished raster (see
     /// ScreenHighlight); null for every normal render.
     highlight: ?ScreenHighlight = null,
+    /// Set for a view of one chart that its producer withdrew: the name of the chart,
+    /// or "". The finished picture gets stripes and a band, which no setting hides.
+    cancelled_chart: ?[]const u8 = null,
     /// The embedded label face; null only if the embedded TTF fails to parse.
     fnt: ?fontmod.Font = null,
     fnt_bold: ?fontmod.Font = null,
@@ -207,6 +238,7 @@ pub const PixelSurface = struct {
         .size_scale = sizeScale,
         .set_contour_ladder = setContourLadder,
         .draw_contour_label = drawContourLabel,
+        .shallow_pattern = shallowPattern,
         .draw_depth_text = drawDepthText,
     };
 
@@ -242,15 +274,26 @@ pub const PixelSurface = struct {
             .h_px = h_px,
             .px_per_tile = px_per_tile,
             .scale = px_per_tile / @as(f32, @floatFromInt(tile_extent)),
+            .zoom_stretch = @exp2(zoom - @round(zoom)),
             .fnt = fontmod.Font.init(fontmod.notosans) catch null,
             .fnt_bold = fontmod.Font.init(fontmod.notosans_bold) catch null,
             .fnt_italic = fontmod.Font.init(fontmod.notosans_italic) catch null,
         };
     }
 
+    /// Draws each tile `factor` times wider than px_per_tile, for a view past
+    /// the deepest zoom of an archive. The geometry grows. The symbols, the
+    /// lines, the patterns, and the text keep their size.
+    pub fn setStretch(self: *PixelSurface, factor: f32) void {
+        self.scale *= factor / self.stretch;
+        self.stretch = factor;
+    }
+
     /// Position the NEXT tile's geometry: its top-left corner in canvas px.
     pub fn setOrigin(self: *PixelSurface, x: f32, y: f32) void {
         self.origin = .{ .x = x, .y = y };
+        if (!self.has_origin) self.first_origin = self.origin;
+        self.has_origin = true;
     }
 
     pub fn asSurface(self: *PixelSurface) rs.Surface {
@@ -279,6 +322,29 @@ pub const PixelSurface = struct {
         return out;
     }
 
+    /// The canvas rings of a see-through fill, cut at the borders of the tile
+    /// (seethrough.zig). A border that is inside of a pixel gives that pixel a
+    /// part of each fill, which is less than one full fill. So the border goes
+    /// to the nearest whole pixel.
+    fn cutToTile(self: *PixelSurface, rings: []const []const rs.TilePoint) ![]const []const cv.Point {
+        const parts = try seethrough.cut(self.a, rings);
+        const out = try self.toCanvas(parts);
+        for (parts, out) |part, pts| for (part, @constCast(pts)) |p, *q| {
+            if (p.x == 0 or p.x == tile.EXTENT) q.x = self.border(self.origin.x, self.first_origin.x, p.x != 0);
+            if (p.y == 0 or p.y == tile.EXTENT) q.y = self.border(self.origin.y, self.first_origin.y, p.y != 0);
+        };
+        return out;
+    }
+
+    /// The whole pixel of the border of a tile: its near side, or its `far`
+    /// side. Each border is a count of tiles from the first tile of the view,
+    /// so the two tiles of a border get one result.
+    fn border(self: *const PixelSurface, at: f32, first: f32, far: bool) f32 {
+        const width = @as(f64, self.scale) * @as(f64, @floatFromInt(tile.EXTENT));
+        const n = @round((@as(f64, at) - first) / width) + @as(f64, if (far) 1 else 0);
+        return @floatCast(@round(first + n * width));
+    }
+
     fn push(self: *PixelSurface, layer: OpLayer, kind: OpKind) !void {
         try self.ops.append(self.a, .{ .layer = layer, .prio = self.cur.display_priority, .display_plane = self.cur.display_plane, .seq = self.ops.items.len, .kind = kind });
     }
@@ -289,10 +355,12 @@ pub const PixelSurface = struct {
 
     fn beginFeature(ctx: *anyopaque, meta: *const rs.FeatureMeta) rs.Error!void {
         const self = sp(ctx);
-        self.cur = meta.*;
+        self.cur = resolve.liveMeta(meta, self.settings);
         // Category / viewing-group / SCAMIN gates apply per feature; the
         // symbol-specific ISODGR01 case re-evaluates at drawSymbol (P3).
-        self.cur_visible = resolve.visible(meta, null, self.zoom, self.settings);
+        // A view of a cancelled chart draws its own stripes: see drawCancelled.
+        self.cur_visible = resolve.visible(meta, null, self.zoom, self.settings) and
+            !(meta.cancelled and self.cancelled_chart != null);
     }
 
     fn fillArea(ctx: *anyopaque, token: rs.ColorToken, rings: []const []const rs.TilePoint, depth: ?rs.DepthRange) rs.Error!void {
@@ -308,16 +376,22 @@ pub const PixelSurface = struct {
         const name = if (depth) |d| resolve.seabedToken(d, &effm) else ft.name;
         var col = self.resolveColor(name);
         col.a = ft.alpha;
-        try self.push(.area, .{ .fill = .{ .rings = try self.toCanvas(rings), .color = col } });
+        // The canvas ends at the border of a scene of one tile. The PDF canvas
+        // draws each color opaque, so its tiles overlap.
+        const cut = col.a < 255 and self.has_origin and self.output != .pdf;
+        const drawn = if (cut) try self.cutToTile(rings) else try self.toCanvas(rings);
+        if (drawn.len == 0) return;
+        try self.push(.area, .{ .fill = .{ .rings = drawn, .color = col } });
     }
 
     /// Device px per CSS px: the supersample factor (a 512px tile is the @2x
-    /// render of the 256 baseline) times the mariner's physical-size
+    /// render of the 256 baseline, and the fraction of the zoom is no part of
+    /// it: a symbol has a fixed size at each zoom) times the mariner's physical-size
     /// multiplier (settings.size_scale — the style applies the same factor to
     /// icon-size / line-width / text-size so 1 S-52 mm reads as a true mm on
     /// a calibrated display).
     fn devScale(self: *const PixelSurface) f64 {
-        return self.settings.size_scale * @as(f64, @floatCast(self.px_per_tile)) / 256.0;
+        return self.settings.size_scale * @as(f64, @floatCast(self.px_per_tile)) / (256.0 * self.zoom_stretch);
     }
 
     /// devScale with the mariner's extra TEXT multiplier (mariner.text_size_scale) —
@@ -331,8 +405,16 @@ pub const PixelSurface = struct {
     /// complex-linestyle periods (scene.walkComplexRun), so --scale widens the
     /// spacing AND enlarges the bricks together (matching drawSymbol's devScale).
     /// NOT devScale: the period is in tile-coord and gets px_per_tile separately.
+    /// In a stretched tile a period of the same size has fewer tile units.
     fn sizeScale(ctx: *anyopaque) f64 {
-        return sp(ctx).settings.size_scale;
+        const self = sp(ctx);
+        return self.settings.size_scale / (self.stretch * self.zoom_stretch);
+    }
+
+    fn shallowPattern(ctx: *anyopaque, depth: rs.DepthRange) bool {
+        const self = sp(ctx);
+        const eff = self.effSettings();
+        return resolve.shallowPattern(depth, &eff);
     }
 
     fn fillPattern(ctx: *anyopaque, name: rs.SymbolName, rings: []const []const rs.TilePoint) rs.Error!void {
@@ -350,10 +432,8 @@ pub const PixelSurface = struct {
         const self = sp(ctx);
         if (!self.cur_visible) return;
         const w: f32 = @floatCast(width_px * self.devScale());
-        const d: ?[2]f32 = switch (dash) {
-            .solid => null,
-            .dashed => .{ DASH_ON * w, DASH_OFF * w },
-        };
+        const mm = sndfrm.PX_PER_MM * self.devScale();
+        const d: ?[2]f32 = if (dash.pattern()) |p| .{ @floatCast(p[0] * mm), @floatCast(p[1] * mm) } else null;
         const canvas_lines = try self.toCanvas(lines);
         try self.push(.line, .{ .stroke = .{ .lines = canvas_lines, .width = w, .dash = d, .color = self.resolveColor(token) } });
         // Depth-contour label: the value in the mariner's unit, placed at the
@@ -398,16 +478,13 @@ pub const PixelSurface = struct {
         const store = self.store orelse return;
         // Re-gate with the symbol name: ISODGR01 rides its own toggle.
         if (!resolve.visible(&self.cur, name, self.zoom, self.settings)) return;
-        // The style path gates INFORM01 information callouts behind
-        // show_inform_callouts (mariner.zig); mirror it here like the vector
-        // surface does, so all three portrayal paths agree.
-        if (!self.settings.show_inform_callouts and std.mem.eql(u8, name, "INFORM01")) return;
-        // Live danger swap (mirrors mariner.pointSymbolImage): a danger lying
-        // DEEPER than the mariner's safety contour draws the subdued DANGER02.
+        if (!resolve.markVisible(name, self.settings)) return;
+        // Live danger swap (mirrors mariner.pointSymbolImage): a danger
+        // below the mariner's safety depth draws the subdued DANGER02
+        // (OBSTRN07, WRECKS05).
         var eff = name;
         if (danger_depth) |dd| {
-            const sc = self.eff_safety orelse self.settings.safety_contour;
-            eff = if (dd > sc) "DANGER02" else "DANGER01";
+            eff = if (dd > self.settings.safety_depth) "DANGER02" else "DANGER01";
         }
         const s = store.get(eff) orelse return; // unknown glyph: skip (the tile
         // path shows QUESMRK1 for unmapped CLASSES; an unmapped symbol NAME is
@@ -503,10 +580,10 @@ pub const PixelSurface = struct {
         // The label in the mariner's language. The scene fills style.national
         // and replay reads it back from the tile, so both paths arrive here
         // the same way.
-        const shown = rs.nationalFor(style.national, self.settings.preferred_language) orelse text;
+        const shown = rs.labelText(text, style, self.settings.preferred_language, self.settings.official_text);
         const font_px: f32 = @floatCast(if (style.font_size > 0) style.font_size else 12);
         // LocalOffset is millimetres, converted inside pushText at the S-52
-        // screen pitch (2.835 px/mm x device scale) — NOT via em units of the
+        // screen pitch (3.78 px/mm x device scale) — NOT via em units of the
         // font size, which would overshoot the spec offset for a 12px label.
         const ox: f32 = @floatCast(style.offset_x);
         const oy: f32 = @floatCast(style.offset_y);
@@ -627,6 +704,7 @@ pub const PixelSurface = struct {
             .bbox = .{ bbox[0] - halo_w, bbox[1] - halo_w, bbox[2] + halo_w, bbox[3] + halo_w },
             .group = group,
             .class = self.cur.class,
+            .line = .{ .x = anchor.x, .y = anchor.y, .dy_mm = oy_mm, .column = dc.column(halign, valign, ox_mm) },
         } });
     }
 
@@ -644,6 +722,58 @@ pub const PixelSurface = struct {
                 try canvas.drawGlyphRun(&t.run);
             },
         };
+    }
+
+    /// The band and the stripes over a chart that its producer withdrew. They are in
+    /// canvas pixels, so each part of the view has them at each zoom. The stripes are
+    /// partly clear, and the chart under them stays readable.
+    fn drawCancelled(self: *PixelSurface, canvas: cv.Canvas) !void {
+        const name = self.cancelled_chart orelse return;
+        const w: f32 = @floatFromInt(self.w_px);
+        const h: f32 = @floatFromInt(self.h_px);
+        const px: f32 = @floatCast(self.textDev());
+        const color = self.resolveColor("CHMGD");
+        // White is dim at dusk and at night, so the text has the color of the contour labels.
+        const ink = switch (self.palette) {
+            .day => self.resolveColor("CHWHT"),
+            .dusk => cv.Color{ .r = 0xdd, .g = 0xe7, .b = 0xec },
+            .night => cv.Color{ .r = 0xaa, .g = 0xb7, .b = 0xbf },
+        };
+        var clear = color;
+        clear.a = 150;
+        // The PDF canvas has no partly clear colors, so its stripes are thinner.
+        const width: f32 = if (self.output == .pdf) 1.5 else 3;
+        var c: f32 = 22 * px;
+        while (c < w + h) : (c += 44 * px) {
+            try canvas.strokePath(&.{&.{ .{ .x = 0, .y = c }, .{ .x = c, .y = 0 } }}, width * px, null, clear);
+        }
+
+        const texts = [_]struct { text: []const u8, size: f32, face: u32, y: f32 }{
+            .{ .text = "CANCELLED CHART", .size = 20, .face = 1, .y = 20 },
+            .{
+                .text = try std.fmt.allocPrint(self.a, "{s} is withdrawn. Do not use it to navigate.", .{if (name.len > 0) name else "The chart"}),
+                .size = 16,
+                .face = 0,
+                .y = 43,
+            },
+        };
+        var runs: [texts.len]?Op = @splat(null);
+        // The band is at most a third of the picture, and its text fits the width.
+        var fit: f32 = @min(1, h / (3 * 58 * px));
+        for (0..2) |pass| {
+            for (texts, &runs) |t, *run| {
+                const face = if (t.face == 1) &(self.fnt_bold orelse continue) else &(self.fnt orelse continue);
+                const n = self.ops.items.len;
+                try self.pushText(face, t.face, t.text, t.size * fit, "left", "middle", 0, 0, ink, false, 0, .{ .x = 14 * px * fit, .y = t.y * px * fit });
+                run.* = if (self.ops.items.len > n) self.ops.pop() else null;
+                if (pass == 0) if (run.*) |r| {
+                    fit = @min(fit, fit * (w - 14 * px * fit) / r.kind.text.bbox[2]);
+                };
+            }
+        }
+        const y = 58 * px * fit;
+        try canvas.fillPath(&.{&.{ .{ .x = 0, .y = 0 }, .{ .x = w, .y = 0 }, .{ .x = w, .y = y }, .{ .x = 0, .y = y } }}, color, .nonzero);
+        for (&runs) |*run| if (run.*) |*r| try canvas.drawGlyphRun(&r.kind.text.run);
     }
 
     // Paint the selection HIGHLIGHT (if any) over the finished chart: a ring +
@@ -727,7 +857,7 @@ pub const PixelSurface = struct {
         for (self.ops.items) |op| {
             if (op.kind != .text) continue;
             const b = op.kind.text.bbox;
-            try pool.add(self.a, op.seq, op.kind.text.group, op.kind.text.class, op.kind.text.run.text, .{ .x0 = b[0], .y0 = b[1], .x1 = b[2], .y1 = b[3] });
+            try pool.addLine(self.a, op.seq, op.kind.text.group, op.kind.text.class, op.kind.text.run.text, .{ .x0 = b[0], .y0 = b[1], .x1 = b[2], .y1 = b[3] }, op.kind.text.line);
         }
         // Canvas px include the device scale (supersample x physical), so the
         // reference spacing scales with it.
@@ -739,14 +869,16 @@ pub const PixelSurface = struct {
         std.mem.sort(Op, self.ops.items, self.settings.imageBeneath(), orderLt);
 
         switch (self.output) {
-            .png => {
+            .png, .ppm => {
                 var rc = try raster.RasterCanvas.init(self.a, self.w_px, self.h_px);
                 defer rc.deinit();
                 // NODTA under everything (S-52 no-data); the palette picks the shade.
                 // The isolated-feature thumbnail overrides this via bg_token.
                 rc.clear(self.resolveColor(self.bg_token orelse "NODTA"));
                 try self.paintOps(rc.asCanvas(), &kept);
+                try self.drawCancelled(rc.asCanvas());
                 try self.drawHighlight(rc.asCanvas());
+                if (self.output == .ppm) return encodePpm(out, rc.px, rc.w, rc.h);
                 return png.encodeRgba(out, rc.px, rc.w, rc.h);
             },
             .pdf => {
@@ -763,6 +895,7 @@ pub const PixelSurface = struct {
                 const bg_rings = [_][]const cv.Point{&bg};
                 try canvas.fillPath(&bg_rings, self.resolveColor(self.bg_token orelse "NODTA"), .nonzero);
                 try self.paintOps(canvas, &kept);
+                try self.drawCancelled(canvas);
                 try self.drawHighlight(canvas);
                 return pc.finish(out);
             },
@@ -781,6 +914,7 @@ pub const PixelSurface = struct {
                 const bg_rings = [_][]const cv.Point{&bg};
                 try canvas.fillPath(&bg_rings, self.resolveColor(self.bg_token orelse "NODTA"), .nonzero);
                 try self.paintOps(canvas, &kept);
+                try self.drawCancelled(canvas);
                 return out.alloc(u8, 0);
             },
         }
@@ -903,7 +1037,66 @@ test "PixelSurface: resolves tokens, gates SCAMIN, sorts by display_priority" {
     try std.testing.expectEqual(@as(i64, 8), ps.ops.items[1].prio);
 }
 
-test "PixelSurface: unknown token falls back magenta, dashed maps to [4w,3w]" {
+test "PixelSurface: a see-through fill has one color at the borders of the tiles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, test_profile);
+    defer colors.deinit(a);
+    const settings = resolve.Settings{};
+    const none = dc.Kept{};
+    // An area over four tiles, with a hole over the corner that they share. The
+    // fill of a tile goes 64 units past its border.
+    const lo = -tile.BUFFER;
+    const hi = tile.EXTENT + tile.BUFFER;
+    const full = [_]rs.TilePoint{ .{ .x = lo, .y = lo }, .{ .x = hi, .y = lo }, .{ .x = hi, .y = hi }, .{ .x = lo, .y = hi } };
+    var prng = std.Random.DefaultPrng.init(100);
+    for (0..60) |i| {
+        // The borders at each part of a pixel, half pixels too, and tiles of
+        // each size that a view has.
+        const f: f32 = if (i % 6 == 0) 0.5 else prng.random().float(f32);
+        const size: f32 = if (i % 5 == 0) 64 else 45.3 + 45 * prng.random().float(f32);
+        for ([_][]const u8{ "CHBLK,0.75", "CHBLK,0.5", "CHBLK" }) |token| {
+            var ps = PixelSurface.initView(a, &colors, .day, &settings, 12, 60, 60, size, tile.EXTENT);
+            const surf = ps.asSurface();
+            for (0..2) |ty| for (0..2) |tx| {
+                ps.setOrigin(30 + f - size + size * @as(f32, @floatFromInt(tx)), 30 + f - size + size * @as(f32, @floatFromInt(ty)));
+                // The hole has the other winding. It is 256 units to each side.
+                const hx: i32 = if (tx == 0) tile.EXTENT else 0;
+                const hy: i32 = if (ty == 0) tile.EXTENT else 0;
+                const hole = [_]rs.TilePoint{
+                    .{ .x = @max(hx - 256, lo), .y = @max(hy - 256, lo) }, .{ .x = @max(hx - 256, lo), .y = @min(hy + 256, hi) },
+                    .{ .x = @min(hx + 256, hi), .y = @min(hy + 256, hi) }, .{ .x = @min(hx + 256, hi), .y = @max(hy - 256, lo) },
+                };
+                try surf.beginFeature(&.{ .class = "TSEZNE" });
+                try surf.fillArea(token, &.{ &full, &hole }, null);
+            };
+            var rc = try raster.RasterCanvas.init(a, 60, 60);
+            rc.clear(ps.resolveColor("NODTA"));
+            try ps.paintOps(rc.asCanvas(), &none);
+            const at = struct {
+                fn px(c: *const raster.RasterCanvas, x: usize, y: usize) [3]u8 {
+                    return c.px[(y * 60 + x) * 4 ..][0..3].*;
+                }
+            }.px;
+            errdefer std.debug.print("{s}: border at {d}, tile {d}\n", .{ token, 30 + f, size });
+            const want = at(&rc, 2, 2);
+            try std.testing.expect(!std.meta.eql(want, [3]u8{ 160, 160, 160 }));
+            for (0..60) |y| for (0..60) |x| {
+                // Outside of the hole and its edge.
+                const m = size / 16 + 2;
+                const fx = @abs(@as(f32, @floatFromInt(x)) + 0.5 - 30 - f);
+                const fy = @abs(@as(f32, @floatFromInt(y)) + 0.5 - 30 - f);
+                if (fx < m and fy < m) continue;
+                try std.testing.expectEqual(want, at(&rc, x, y));
+            };
+            // The hole shows the ground.
+            try std.testing.expectEqual([3]u8{ 160, 160, 160 }, at(&rc, 30, 30));
+        }
+    }
+}
+
+test "PixelSurface: unknown token falls back magenta, the dashes keep their length for each pen" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -924,9 +1117,18 @@ test "PixelSurface: unknown token falls back magenta, dashed maps to [4w,3w]" {
     const op = ps.ops.items[0].kind.stroke;
     try std.testing.expectEqual(FALLBACK, op.color);
     // Stroke width scales with the device scale (64px canvas = 0.25x the 256
-    // baseline): 2 CSS px -> 0.5 device px; dash [4w, 3w] follows.
+    // baseline): 2 CSS px -> 0.5 device px.
     try std.testing.expectEqual(@as(f32, 0.5), op.width);
-    try std.testing.expectEqual([2]f32{ 2, 1.5 }, op.dash.?);
+    // A dash is 3.6 mm of 5.4 mm, and a dot 0.6 mm of 1.8 mm, at 96 px per inch.
+    for ([_]f64{ 1, 4 }) |pen| {
+        for ([_]rs.Dash{ .dashed, .dotted, .solid }, [_]?[2]f32{ .{ 3.6, 1.8 }, .{ 0.6, 1.2 }, null }) |dash, want| {
+            try surf.strokeLine("CHBLK", pen, dash, &lines, null);
+            const got = ps.ops.items[ps.ops.items.len - 1].kind.stroke.dash;
+            if (want) |mm| {
+                for (mm, got.?) |m, px| try std.testing.expectApproxEqAbs(m / 25.4 * 96 / 4, px, 1e-3);
+            } else try std.testing.expect(got == null);
+        }
+    }
     // 4096-extent geometry landed in 64px space.
     try std.testing.expectEqual(@as(f32, 32), op.lines[0][1].y);
     try std.testing.expectEqual(@as(f32, 64), op.lines[0][1].x);
@@ -973,17 +1175,18 @@ test "drawSymbol: pivot/scale/rotate transform, even-odd fill, danger swap, soun
 
     const meta = rs.FeatureMeta{ .display_priority = 9 };
     try surf.beginFeature(&meta);
-    // scale 0.02835 px per 0.01mm -> k = 2.835 px/mm at 256px; 90° rotation.
+    // A symbol of the catalogue is in mm: 96 px in an inch at 256px; 90° rotation.
+    const mm: f32 = 96.0 / 25.4;
     try surf.drawSymbol("BOYLAT13", .{ .x = 128, .y = 128 }, 90, sndfrm.SYMBOL_SCALE, false, .point, null);
     try surf.endFeature();
     try std.testing.expectEqual(@as(usize, 1), ps.ops.items.len);
     const fill = ps.ops.items[0].kind.fill;
     try std.testing.expectEqual(cv.FillRule.even_odd, fill.rule);
-    // (-1,-1)mm * 2.835, rotated 90° -> (2.835, -2.835) + anchor(128,128).
-    try std.testing.expectApproxEqAbs(@as(f32, 128 + 2.835), fill.rings[0][0].x, 1e-2);
-    try std.testing.expectApproxEqAbs(@as(f32, 128 - 2.835), fill.rings[0][0].y, 1e-2);
+    // (-1,-1)mm, rotated 90° -> (1,-1)mm + anchor(128,128).
+    try std.testing.expectApproxEqAbs(128 + mm, fill.rings[0][0].x, 1e-2);
+    try std.testing.expectApproxEqAbs(128 - mm, fill.rings[0][0].y, 1e-2);
 
-    // Danger swap: deeper than the (default 10 m) safety contour -> DANGER02.
+    // Danger swap: deeper than the (default 10 m) safety depth -> DANGER02.
     try surf.beginFeature(&meta);
     try surf.drawSymbol("DANGER01", .{ .x = 10, .y = 10 }, 0, sndfrm.SYMBOL_SCALE, false, .point, 15.0);
     try surf.drawSymbol("DANGER01", .{ .x = 10, .y = 10 }, 0, sndfrm.SYMBOL_SCALE, false, .point, 5.0);
@@ -1003,6 +1206,26 @@ test "drawSymbol: pivot/scale/rotate transform, even-odd fill, danger swap, soun
     try surf.endFeature();
     try std.testing.expectEqualStrings("SOUNDG15", fake.hits.items[5]);
     try std.testing.expectEqualStrings("SOUNDG04", fake.hits.items[6]);
+}
+
+test "PixelSurface: the size of a mark does not follow the zoom" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var colors = try resolve.Colors.init(a, test_profile);
+    const settings = resolve.Settings{};
+    for ([_]f64{ 14.0, 14.4, 14.49, 14.5, 14.75, 13.9 }) |zoom| {
+        for ([_]f64{ 1, 2 }) |dpr| {
+            // The size of a tile in a view (scene.generateView).
+            const per_tile = 256.0 * std.math.pow(f64, 2.0, zoom - @round(zoom)) * dpr;
+            var ps = PixelSurface.initView(a, &colors, .day, &settings, zoom, 512, 512, @floatCast(per_tile), 4096);
+            try std.testing.expectApproxEqRel(dpr, ps.devScale(), 1e-6);
+            // The period of a complex line style is in tile units: on the canvas
+            // it is as long as on a 256 px tile at a whole zoom.
+            const on_canvas = 40.0 * 4096.0 / 256.0 * PixelSurface.sizeScale(&ps) * ps.scale;
+            try std.testing.expectApproxEqRel(40.0 * dpr, on_canvas, 1e-6);
+        }
+    }
 }
 
 test "drawText: shaping, group gate, halo, and collision declutter" {

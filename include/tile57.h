@@ -220,21 +220,60 @@ const tile57_inventory_row *tile57_inventory_rows(tile57_inventory *inv,
 tile57_status tile57_enc_charts(const char *path, uint8_t **out, size_t *out_len,
                                tile57_error *err);
 
+/* What is in each source chart at `path` (one chart, or a whole ENC_ROOT), as
+ * JSON. Ask it before you use a chart for navigation: a chart that lacks an
+ * update opens and draws as a complete one does.
+ *   {"complete":false,
+ *    "charts":[{"file":"US5MD1MC.000","name":"US5MD1MC","source":{
+ *       "standard":"s57","looked":true,"applied":1,"update":1,
+ *       "complete":false,"cancelled":false,"missingRecords":0,
+ *       "unused":[{"file":"US5MD1MC.002","update":2,"reason":"missing","text":"..."},
+ *                 {"file":"US5MD1MC.003","update":3,"reason":"gap","text":"..."}]}}],
+ *    "lost":[{"file":"US5MD1MD.000","text":"the chart has no feature records"}]}
+ * `standard` is s57 or s101. `looked` is false when nothing looked for updates.
+ * `applied` counts the update files in the chart, and `update` is the number
+ * that the chart is at. `cancelled` is true when the producer withdrew the
+ * chart: its features are the last ones it had. tile57_chart_png and its peers
+ * draw a band and stripes over it. The tiles have only the stripes, so a host that
+ * draws them shows its own message. `missingRecords` counts the records that a
+ * cut file lacks. `reason` is one of missing, gap, in_base,
+ * other_edition, other_chart, other_factors, damaged, unreadable, and wrong_crc,
+ * and `text` is the same for a person. in_base is no fault: a re-issued base has
+ * its earlier updates in it. `complete` is true when no chart is in `lost`, each
+ * chart has each update that is there, and none lacks records.
+ * The call parses each chart. TILE57_OK with the JSON in *out / *out_len (free
+ * with tile57_free). */
+tile57_status tile57_enc_report(const char *path, uint8_t **out, size_t *out_len,
+                                tile57_error *err);
+
+/* tile57_enc_report over in-memory base .000 bytes. Bytes have no folder, so
+ * `looked` and `complete` are false: the chart is the base, and it can have
+ * updates. */
+tile57_status tile57_enc_report_bytes(const uint8_t *base, size_t len,
+                                      uint8_t **out, size_t *out_len,
+                                      tile57_error *err);
+
 /* The features of the S-57 data at `path` (one chart or a whole ENC_ROOT) for
  * the given object classes (comma-separated acronyms, e.g. "DEPARE,DRGARE") as
  * a GeoJSON FeatureCollection: geometry in lon/lat (Polygon rings
  * largest-first, MultiPoint with depths for soundings, LineString/Point as
  * encoded), properties = {"class":"DEPARE", ...the feature's full S-57
  * acronym->value attribute map}. Parsed without portrayal; a whole-ENC_ROOT
- * extraction walks every chart — the caller owns that cost. TILE57_OK with the
- * JSON in *out / *out_len (free with tile57_free); NULL/0 when nothing
- * matched. */
+ * extraction walks every chart — the caller owns that cost. The collection has a
+ * member "report": the object of tile57_enc_report, with only the charts that are
+ * not complete or are cancelled. A native S-101 chart gives the S-57 class and
+ * attributes that its own ones have. TILE57_OK with the JSON in *out / *out_len
+ * (free with tile57_free). NULL/0 when nothing matched and "report" would name no
+ * chart. When nothing matched in a chart that lacks an update, the collection is
+ * empty and has the report. When no chart at `path` opens, the call fails with
+ * the reason. */
 tile57_status tile57_enc_features(const char *path, const char *classes,
                                   uint8_t **out, size_t *out_len,
                                   tile57_error *err);
 
 /* tile57_enc_features over in-memory base .000 bytes (read from a zip member,
- * say) instead of a path. No update chain is applied. */
+ * say) instead of a path. No update chain is applied: "report" says so, with
+ * `looked` false, also when nothing matched. */
 tile57_status tile57_enc_features_bytes(const uint8_t *base, size_t len,
                                         const char *classes,
                                         uint8_t **out, size_t *out_len,
@@ -259,7 +298,9 @@ tile57_status tile57_enc_catalog(const uint8_t *catalog_031, size_t len,
  * its NATIVE band zoom range and nothing else. Returned in *out / *out_len
  * (free with tile57_free); NULL/0 when the chart produced no tiles. For a host
  * persisting a per-chart tile cache to disk — open the archives as charts
- * (section 4) and compose them (section 5). */
+ * (section 4) and compose them (section 5). A chart that does not open, or that
+ * has no features, is an error. An update that does not apply is not: the
+ * archive has the chart without it, and tile57_chart_report names it. */
 tile57_status tile57_bake_chart_bytes(const char *path, uint8_t **out, size_t *out_len,
                                      tile57_error *err);
 
@@ -341,6 +382,21 @@ tile57_status tile57_bake_zip(const char *zip_path, const char *out_dir, uint32_
  * NULL to skip. */
 typedef void (*tile57_bake_label)(void *ctx, uint32_t index);
 
+/* The options of a bake to files. Fill it with tile57_bake_options_defaults,
+ * then change the fields you need. POD; the caller owns it.
+ *   aux            write the text and pictures each chart references beside
+ *                  its archive (default true).
+ *   feature_links  write the S-57 feature links into the tile properties:
+ *                  LNAM (the long name of the feature) and LNAM_REFS (the long
+ *                  names its FFPT pointers name, with commas). Default false. */
+typedef struct tile57_bake_options {
+    bool aux;
+    bool feature_links;
+} tile57_bake_options;
+
+/* Fill *out with the default bake options. */
+tile57_status tile57_bake_options_defaults(tile57_bake_options *out, tile57_error *err);
+
 /* Bake in_paths[i] to out_paths[i], in parallel, freeing each archive right
  * after its write (peak memory is the worker count, not n). Both arrays are
  * caller-allocated and length `n`; parent directories of the outputs must
@@ -361,6 +417,13 @@ tile57_status tile57_bake_files(const char *const *in_paths, const char *const *
                                 size_t n, uint32_t workers,
                                 tile57_bake_progress progress, tile57_bake_label label,
                                 void *progress_ctx, uint32_t *out_baked, tile57_error *err);
+
+/* tile57_bake_files with the bake options `opts` (NULL means the defaults).
+ * Same contract as tile57_bake_files. */
+tile57_status tile57_bake_files_with(const char *const *in_paths, const char *const *out_paths,
+                                     size_t n, uint32_t workers, const tile57_bake_options *opts,
+                                     tile57_bake_progress progress, tile57_bake_label label,
+                                     void *progress_ctx, uint32_t *out_baked, tile57_error *err);
 
 /* tile57_bake_files for RASTER charts: BSB/KAP in, one PMTiles archive of PNG
  * tiles out per chart. Same contract — caller-owned lists, `label` names a
@@ -427,6 +490,14 @@ tile57_status tile57_bake_zip_charts(const char *zip_path, const char *const *na
                                      const char *const *out_paths, size_t n, uint32_t workers,
                                      tile57_bake_progress progress, tile57_bake_label label,
                                      void *progress_ctx, uint32_t *out_baked, tile57_error *err);
+
+/* tile57_bake_zip_charts with the bake options `opts` (NULL means the
+ * defaults). Same contract as tile57_bake_zip_charts. */
+tile57_status tile57_bake_zip_charts_with(const char *zip_path, const char *const *names,
+                                          const char *const *out_paths, size_t n, uint32_t workers,
+                                          const tile57_bake_options *opts,
+                                          tile57_bake_progress progress, tile57_bake_label label,
+                                          void *progress_ctx, uint32_t *out_baked, tile57_error *err);
 
 /* tile57_bake_rasters, reading each BSB/KAP sheet straight out of `zip_path`.
  * Same contract as tile57_bake_rasters, including that `workers` is a memory
@@ -518,6 +589,14 @@ typedef enum {
     TILE57_TILE_TYPE_MVT = 1, /* Mapbox Vector Tile */
     TILE57_TILE_TYPE_MLT = 2, /* MapLibre Tile (the bake default) */
 } tile57_tile_type;
+
+/* What is in the chart: the object of tile57_enc_report with one chart, from the
+ * report that the bake wrote in the archive. `source` is null, and `complete`
+ * false, for an archive that does not say: an older bake, a raster chart, or the
+ * archive of another program. TILE57_OK with the JSON in *out / *out_len (free
+ * with tile57_free). */
+tile57_status tile57_chart_report(tile57_chart *chart, uint8_t **out, size_t *out_len,
+                                  tile57_error *err);
 
 /* Fixed chart metadata. Bounds/anchor validity are flagged (false -> those
  * fields are 0). tile_type is the archive's stored encoding (a
@@ -647,7 +726,9 @@ typedef struct tile57_mariner {
     bool simplified_points, show_full_sector_lines;
     bool text_names, show_light_descriptions, text_other;
     bool date_dependent, highlight_date_dependent;
-    char date_view[9]; /* "YYYYMMDD" or "" (empty -> today) */
+    char date_view[9]; /* "YYYYMMDD", "today", or "" (no viewing date: no
+                        * object is hidden by its dates). Only a style has
+                        * the date filter: a picture shows each object. */
     bool ignore_scamin; /* host debug toggle: drop SCAMIN scale-gating so every
                          * feature shows in-band (the *_scamin layers become a
                          * single ungated layer). NOT an S-52 setting. Default false. */
@@ -656,6 +737,10 @@ typedef struct tile57_mariner {
                          * NOT an S-52 setting. 1.0 = catalogue sizes verbatim. */
     const int32_t *viewing_groups_off; /* S-52 §14.5 fine-grained viewing-group control:
                          * a DENY-LIST of the raw `vg` ids the mariner turned OFF. The
+                         * list hides a symbol by its second group too: 27050 topmarks,
+                         * 90011 marks of low accuracy, 90022 marks of dates. A text
+                         * group (21, 26, 29, ...) hides its texts; the important
+                         * texts (11) always show. The
                          * pointee must outlive the call it is passed to. NULL/len 0 ->
                          * every viewing group shown. */
     uint32_t viewing_groups_off_len;
@@ -742,10 +827,28 @@ typedef struct tile57_mariner {
                          * the portrayed name, so this switches without a
                          * re-bake. Appended for ABI-append-safety; a zeroed
                          * struct keeps the portrayed name. */
+    bool official_text; /* Labels in the form of the S-101 rules: "by" and "bn"
+                         * before the name of a buoy and a beacon, and the seabed
+                         * as an abbreviation ("S"). Off, the default, shows the
+                         * name alone and the seabed in words ("sand"). The bake
+                         * stores the two forms, so this switches without a
+                         * re-bake. Appended for ABI-append-safety; a zeroed
+                         * struct is off. */
+    bool shallow_pattern; /* The shallow water pattern DIAMOND1 on each depth area
+                         * that is not deeper than the safety contour (S-52
+                         * PresLib 10.5.7). It helps to tell the two sides of the
+                         * safety contour apart at night. Default false. The
+                         * viewing group is 90000. Appended for ABI-append-safety;
+                         * a zeroed struct is off. */
 } tile57_mariner;
 
 /* Fill *m with the canonical default mariner settings (so a host needn't
- * hardcode them). date_view is set to "" (today).
+ * hardcode them). date_view is set to "" (no viewing date).
+ *
+ * The values are for smaller boats, and not the ones of S-52: the safety
+ * contour and the safety depth are 10 m (S-52 has 30 m), and the dangers in
+ * shallow water are on. A danger between 10 and 30 m has only its own symbol,
+ * and no danger mark (ISODGR01), until safety_contour is deeper.
  *
  * A call that takes a mariner returns TILE57_ERR_BADARG when a contour or
  * safety depth is not finite, when a size or device scale is not finite or is
@@ -1504,9 +1607,10 @@ typedef struct {
 
 /* Open a compositor over `n` open charts (each a per-chart archive from the
  * bake, opened with tile57_chart_open). Charts whose archives embed no coverage are
- * skipped — they can own no ground; if none carries coverage the open is
- * TILE57_ERR_UNSUPPORTED. The ownership partition is an internal detail: it is
- * found beside the archives, reused when it still matches the cell set, and
+ * skipped — they can own no ground. A chart that its producer withdrew is
+ * skipped too, with each copy of it that is not newer. If no chart is left the
+ * open is TILE57_ERR_UNSUPPORTED. The ownership partition is an internal detail:
+ * it is found beside the archives, reused when it still matches the cell set, and
  * rebuilt (and refreshed on disk) when it does not. Nothing to pass, nothing to
  * manage. TILE57_OK with *out set (close with tile57_compose_close — BEFORE
  * closing the charts). A chart whose archive holds PICTURES (a baked RNC) is
@@ -1671,9 +1775,10 @@ tile57_status tile57_compose_query(tile57_compose *c, double lon, double lat, do
 /* Fill *out with the compositor's zoom range + union coverage bounds. */
 void tile57_compose_get_meta(tile57_compose *c, tile57_compose_meta *out);
 
-/* Charts handed to the open that embed no usable coverage: they own no ground
- * and are absent from every composed tile, so a host reads this to tell a
- * complete quilt from one with holes in it. 0 for a NULL handle.
+/* Charts handed to the open that embed no usable coverage, or that their producer
+ * withdrew: they own no ground and are absent from every composed tile, so a host
+ * reads this to tell a complete quilt from one with holes in it. 0 for a NULL
+ * handle.
  *
  * A call rather than a tile57_compose_meta field: that struct ends on a double
  * with no padding left, so any field added to it moves the bounds and grows the
@@ -1738,6 +1843,16 @@ tile57_status tile57_bake_assets(const char *catalog_dir, tile57_assets *out,
 tile57_status tile57_bake_sprite_mln(const char *catalog_dir, double pixel_ratio,
                                      tile57_scheme scheme,
                                      tile57_assets *out, tile57_error *err);
+/* The pattern sheet of the MapLibre sprite: one seamless tile for each S-101
+ * area fill, named by its bare ID, in pattern_json / pattern_png (only those
+ * two fields are set). A style names it as the sheet "pat" of its sprite
+ * array, so a fill-pattern of "pat:DIAMOND1" is the image DIAMOND1 here. The
+ * tiles have a fixed density, so a pattern repeats at the same period on each
+ * display; pixel_ratio scales the atlas width only. Same arguments as
+ * tile57_bake_sprite_mln. Free with tile57_assets_free. */
+tile57_status tile57_bake_sprite_patterns(const char *catalog_dir, double pixel_ratio,
+                                          tile57_scheme scheme,
+                                          tile57_assets *out, tile57_error *err);
 /* Render ONE comma-joined symbol run (a sounding digit stack such as
  * "SOUNDG11,SOUNDG53") to a pivot-centred RGBA image at pixel_ratio, coloured
  * for `scheme`. The runtime path behind a map client's missing-image event: a
@@ -1923,10 +2038,12 @@ void tile57_symbology_params_defaults(tile57_symbology_params *p);
 
 /* Every item of the catalogue as JSON, sorted by ID:
  *   {"px_per_mm":N, "symbols":[{"id","desc","bounds":[x0,y0,x1,y1]}],
- *    "linestyles":[{"id","desc"}], "patterns":[{"id","desc"}],
+ *    "linestyles":[{"id","desc"}], "patterns":[{"id","desc","cell":[w,h]}],
  *    "colors":{"day":[{"token","desc","hex","rgb":[r,g,b]}],"dusk":[...],"night":[...]}}
  * px_per_mm is the CSS px in one mm of an item at scale 1. `bounds` is the
- * extent of the drawing of a symbol about its pivot, in mm.
+ * extent of the drawing of a symbol about its pivot, in mm. `cell` is the
+ * lattice cell of a pattern, in mm. The cell in device px is
+ * cell * px_per_mm * scale * pixel_ratio, and its cap is 854 px on a side.
  * Free *out with tile57_free. */
 tile57_status tile57_symbology_list(uint8_t **out, size_t *out_len, tile57_error *err);
 
@@ -1936,8 +2053,11 @@ tile57_status tile57_symbology_list(uint8_t **out, size_t *out_len, tile57_error
  * fills the box. NULL `p` gives the defaults. An ID that the catalogue does
  * not have gives TILE57_OK with *out NULL. TILE57_ERR_BADARG: an argument is
  * NULL, `kind` or `palette` is not a value of its enum, a number is not
- * finite or is out of its range, or `ground` is empty or longer than 16
- * bytes. TILE57_ERR_RENDER: the drawing fails. Free *out with tile57_free. */
+ * finite or is out of its range, `ground` is empty or longer than 16
+ * bytes, or the cell of a pattern is over 854 device px on a side at this
+ * scale and pixel ratio. The message of `err` names the field and its limit,
+ * or the pattern, its cell in px, and the cap.
+ * TILE57_ERR_RENDER: the drawing fails. Free *out with tile57_free. */
 tile57_status tile57_symbology_png(tile57_symbology_kind kind, const char *id,
                                    const tile57_symbology_params *p,
                                    uint8_t **out, size_t *out_len, tile57_error *err);

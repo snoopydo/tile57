@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const s57 = @import("s57");
 const instructions = @import("s101").instructions;
 const catalogue = @import("s101").catalogue;
+const adapter = @import("s101").adapter;
 const style = @import("style");
 
 pub const SYMINS_ATTR: u16 = 192;
@@ -201,9 +202,9 @@ fn syminsFormatSubstitute(a: Allocator, f: s57.Feature, format: []const u8, name
     return out.items;
 }
 
-/// Parse a SYMINS TX()/TE() instruction into a Text. The Text model carries the
-/// label string, colour and viewing group; the S-52 justification / offset / font /
-/// halo fields are dropped (tracked OpText findings), matching the current text path.
+/// Parse a SYMINS TX()/TE() instruction into a Text. The fields after the text are
+/// the same in both: HJUST, VJUST, SPACE, CHARS, XOFFS, YOFFS, COLOUR, DISPLAY
+/// (S-52 PresLib, the command words TX and TE). SPACE is not used.
 fn syminsText(a: Allocator, f: s57.Feature, op: []const u8, params: []const u8) !?instructions.Text {
     const args = try syminsSplitArgs(a, params);
     var text: []const u8 = "";
@@ -235,13 +236,61 @@ fn syminsText(a: Allocator, f: s57.Feature, op: []const u8, params: []const u8) 
     var color = std.mem.trim(u8, syminsArgAt(args, color_idx), " \t");
     if (color.len == 0) color = "CHBLK";
     const group = std.fmt.parseInt(i64, std.mem.trim(u8, syminsArgAt(args, display_idx), " \t"), 10) catch 0;
-    return instructions.Text{ .text = text, .color = color, .group = group };
+    const at = color_idx - 7; // the index before HJUST
+    const chars = syminsTrimQuotes(syminsArgAt(args, at + 4)); // style, weight, width, then the body size
+    // The body size is in pica points of 0.351 mm. 10 is the default of S-52.
+    const body: f64 = if (chars.len > 3) blk: {
+        const n = std.fmt.parseInt(u8, chars[3..], 10) catch 10;
+        break :blk @floatFromInt(if (n == 0) 10 else @min(n, 99));
+    } else 10;
+    const mm = body * 0.351;
+    return instructions.Text{
+        .text = text,
+        .color = color,
+        .group = group,
+        .font_size = if (body == 10) 0 else 12 * body / 10,
+        .weight = if (chars.len > 1 and chars[1] == '6') .bold else .regular,
+        .halign = switch (syminsInt(syminsArgAt(args, at + 1))) {
+            1 => "center",
+            2 => "right",
+            else => "left",
+        },
+        .valign = switch (syminsInt(syminsArgAt(args, at + 2))) {
+            2 => "middle",
+            3 => "top",
+            else => "bottom",
+        },
+        .offset_x = syminsNumber(syminsArgAt(args, at + 5)) * mm,
+        .offset_y = syminsNumber(syminsArgAt(args, at + 6)) * mm,
+    };
 }
+
+fn syminsInt(s: []const u8) i64 {
+    return std.fmt.parseInt(i64, s, 10) catch 0;
+}
+
+/// The offset of a text in body sizes. A value that is not a number, or is out of
+/// a sane range, reads as 0.
+fn syminsNumber(s: []const u8) f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return 0;
+    return if (@abs(v) <= 100) v else 0;
+}
+
+// The place of a NEWOBJ in the paint order. S-52 leaves it to a look-up table.
+// The S-101 catalogue has the class VirtualAISAidToNavigation for NEWOBJ, with
+// this group and this priority. A fill has the priority of the fills of S-101,
+// so that it covers no mark of the chart.
+const VIEWING_GROUP = 21020;
+const PRIORITY = 18;
+const FILL_PRIORITY = 3;
 
 /// Build an S-101 Portrayal from a NEWOBJ's SYMINS attribute, or null when there is
 /// no usable SYMINS (caller then falls back to the default new-object symbology).
 /// Geometry/anchoring/clipping is handled by processFeatureParsed exactly like a rule stream.
+/// Null for a virtual AIS aid of a known type too: S-101 has a class and a symbol
+/// for it, and S-101 goes before S-52.
 pub fn buildSyminsPortrayal(a: Allocator, f: s57.Feature) !?instructions.Portrayal {
+    if (adapter.virtualAidType(f) != null) return null;
     const raw0 = f.attr(SYMINS_ATTR) orelse return null;
     const raw = std.mem.trim(u8, raw0, " ");
     if (raw.len == 0) return null;
@@ -270,9 +319,8 @@ pub fn buildSyminsPortrayal(a: Allocator, f: s57.Feature) !?instructions.Portray
             if (w <= 0) w = 1;
             w = @min(w, MAX_LINE_WIDTH);
             const st = std.mem.trim(u8, args[0], " \t");
-            const dashed = std.ascii.eqlIgnoreCase(st, "DASH") or std.ascii.eqlIgnoreCase(st, "DOTT");
             try lines.append(a, .{
-                .style = if (dashed) "dash" else "solid",
+                .style = if (std.ascii.eqlIgnoreCase(st, "DASH")) "dashed" else if (std.ascii.eqlIgnoreCase(st, "DOTT")) "dotted" else "solid",
                 .width = @floatFromInt(w),
                 .color = std.mem.trim(u8, args[2], " \t"),
             });
@@ -291,7 +339,11 @@ pub fn buildSyminsPortrayal(a: Allocator, f: s57.Feature) !?instructions.Portray
     if (points.items.len == 0 and texts.items.len == 0 and lines.items.len == 0 and
         patterns.items.len == 0 and fill_token == null) return null;
     return instructions.Portrayal{
+        .display_priority = PRIORITY,
+        .cat = 1,
+        .vg = VIEWING_GROUP,
         .fill_token = fill_token,
+        .fill_paint = .{ .priority = FILL_PRIORITY, .vg = VIEWING_GROUP, .cat = 1 },
         .patterns = patterns.items,
         .lines = lines.items,
         .points = points.items,
@@ -406,7 +458,7 @@ test "buildSyminsPortrayal parses SY/TX/LS/LC/AC/AP" {
     try std.testing.expectEqual(@as(i64, 28), p.texts[0].group);
 
     try std.testing.expectEqual(@as(usize, 3), p.lines.len); // 2x LS + 1x LC
-    try std.testing.expectEqualStrings("dash", p.lines[0].style); // DASH -> dashed
+    try std.testing.expectEqualStrings("dashed", p.lines[0].style); // DASH
     try std.testing.expectEqual(@as(f64, 3), p.lines[0].width);
     try std.testing.expectEqualStrings("CHGRD", p.lines[0].color);
     try std.testing.expectEqualStrings("solid", p.lines[1].style); // SOLD -> solid
@@ -425,4 +477,29 @@ test "buildSyminsPortrayal parses SY/TX/LS/LC/AC/AP" {
     const ps = (try buildSyminsPortrayal(a, f_semi)) orelse return error.NoPortrayal;
     try std.testing.expectEqual(@as(usize, 1), ps.texts.len);
     try std.testing.expectEqualStrings("a;b", ps.texts[0].text);
+}
+
+test "the text of a SYMINS keeps its place, and the marks have a priority over the water" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = (try buildSyminsPortrayal(arena.allocator(), testFeature("AC(DEPVS);TX('V-AIS',3,2,2,'15110',2,0,CHMGD,11);TE('%s','VALSOU',2,1,2,'16120',4,-1,CHMGD,29);TX('X',1,3,2,'15110',nan,1e9,CHBLK,11)", "WP1"))).?;
+    try std.testing.expectEqual(@as(i64, 18), p.display_priority);
+    try std.testing.expectEqual(@as(i64, 21020), p.vg);
+    try std.testing.expectEqual(@as(i64, 3), p.fill_paint.?.priority);
+    try std.testing.expectEqualStrings("left", p.texts[0].halign);
+    try std.testing.expectEqualStrings("middle", p.texts[0].valign);
+    try std.testing.expectApproxEqAbs(@as(f64, 7.02), p.texts[0].offset_x, 1e-9);
+    try std.testing.expectEqual(@as(f64, 0), p.texts[0].font_size);
+    // A body size of 20 pica points doubles the size and the offset unit.
+    try std.testing.expectEqualStrings("WP1", p.texts[1].text);
+    try std.testing.expectEqualStrings("right", p.texts[1].halign);
+    try std.testing.expectEqualStrings("bottom", p.texts[1].valign);
+    try std.testing.expectApproxEqAbs(@as(f64, 28.08), p.texts[1].offset_x, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -7.02), p.texts[1].offset_y, 1e-9);
+    try std.testing.expectEqual(@as(f64, 24), p.texts[1].font_size);
+    try std.testing.expect(p.texts[1].weight == .bold);
+    try std.testing.expectEqualStrings("center", p.texts[2].halign);
+    try std.testing.expectEqualStrings("top", p.texts[2].valign);
+    try std.testing.expectEqual(@as(f64, 0), p.texts[2].offset_x);
+    try std.testing.expectEqual(@as(f64, 0), p.texts[2].offset_y);
 }

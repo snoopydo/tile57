@@ -33,7 +33,7 @@ command tile57_bake_sprite_mln {
     synopsis {tile57_status tile57_bake_sprite_mln(const char *catalog_dir, double pixel_ratio, tile57_scheme scheme, tile57_assets *out, tile57_error *err);}
     summary {Makes the MapLibre sprite atlas: one PNG of all symbols, each cell centered on the pivot of its symbol, and its JSON index.}
     description {
-        Only `sprite_json` and `sprite_png` are set. The JSON is `{name:{x,y,width,height,pixelRatio}}`.
+        Only `sprite_json` and `sprite_png` are set. The JSON is `{name:{x,y,width,height,pixelRatio}}`. Each name is the bare S-101 ID of the symbol. The area fill patterns are a separate sheet: see `tile57_bake_sprite_patterns`.
 
         PIXEL_RATIO is the density of the display (1, or 2 for HiDPI). The cells have that many device pixels for each reference pixel. The size on the screen does not change. A host of the GPU scene must give the same value to `tile57_chart_gpu_scene`. 0 means 1.
 
@@ -48,13 +48,46 @@ command tile57_bake_sprite_mln {
     zig {
         function {tile57.sprite.spriteMln}
         errors tile57.sprite.spriteMln {NoSpaceLeft OutOfMemory PngEncode}
-        synopsis {pub fn sprite.spriteMln(a: std.mem.Allocator, symbols: []const SvgSrc, fills: []const AreaFillSrc, css_data: []const u8, soundings: []const []const u8, ratio: f64) !Atlas}
-        description {The call makes the MapLibre sprite atlas from the SVG symbols, the area fills, and the CSS of the catalogue, at the display density RATIO. `Atlas` has the fields `png` and `json`. Use an arena for A.}
+        synopsis {pub fn sprite.spriteMln(a: std.mem.Allocator, symbols: []const SvgSrc, css_data: []const u8, soundings: []const []const u8, ratio: f64) !Atlas}
+        description {The call makes the MapLibre sprite atlas from the SVG symbols and the CSS of the catalogue, at the display density RATIO. `Atlas` has the fields `png` and `json`. Use an arena for A.}
         code {
-            fn sprite(symbols: []const tile57.sprite.SvgSrc, fills: []const tile57.sprite.AreaFillSrc, css: []const u8) !void {
+            fn sprite(symbols: []const tile57.sprite.SvgSrc, css: []const u8) !void {
                 var arena = std.heap.ArenaAllocator.init(gpa);
                 defer arena.deinit();
-                const atlas = try tile57.sprite.spriteMln(arena.allocator(), symbols, fills, css, &.{}, 2.0);
+                const atlas = try tile57.sprite.spriteMln(arena.allocator(), symbols, css, &.{}, 2.0);
+                std.debug.print("{d}x{d}\n", .{ atlas.width, atlas.height });
+            }
+        }
+    }
+}
+
+command tile57_bake_sprite_patterns {
+    group {c:Style and assets}
+    synopsis {tile57_status tile57_bake_sprite_patterns(const char *catalog_dir, double pixel_ratio, tile57_scheme scheme, tile57_assets *out, tile57_error *err);}
+    summary {Makes the pattern sheet of the MapLibre sprite: one PNG of all area fill patterns, each cell a seamless tile, and its JSON index.}
+    description {
+        Only `pattern_json` and `pattern_png` are set. The JSON is `{name:{x,y,width,height,pixelRatio}}`. Each name is the bare S-101 ID of the area fill.
+
+        A style from `tile57_style_build` names this sheet as the sheet `pat` of its sprite array, so a fill pattern `pat:DIAMOND1` is the image `DIAMOND1` of this sheet. An area fill and a symbol can have the same ID: the two sheets keep them apart.
+
+        The tiles have one density on every display, so a pattern repeats at the same period. PIXEL_RATIO sets the width of the atlas only. SCHEME selects the palette of the artwork.
+    }
+    argument pixel_ratio { summary {The density of the display. 0 means 1.} }
+    argument scheme { summary {The palette of the artwork: day, dusk, or night.} }
+    returns {The atlas in `*out`. Free it with `tile57_assets_free`.}
+    status TILE57_ERR_BADARG {OUT is NULL.}
+    status TILE57_ERR_IO {The call cannot read CATALOG_DIR.}
+    see {tile57_bake_sprite_mln {tile57 sprite-mln}}
+    zig {
+        function {tile57.sprite.spritePatterns}
+        errors tile57.sprite.spritePatterns {NoSpaceLeft OutOfMemory PngEncode}
+        synopsis {pub fn sprite.spritePatterns(a: std.mem.Allocator, symbols: []const SvgSrc, fills: []const AreaFillSrc, css_data: []const u8, ratio: f64) !Atlas}
+        description {The call makes the pattern sheet from the SVG symbols, the area fills, and the CSS of the catalogue. `Atlas` has the fields `png` and `json`. Use an arena for A.}
+        code {
+            fn patterns(symbols: []const tile57.sprite.SvgSrc, fills: []const tile57.sprite.AreaFillSrc, css: []const u8) !void {
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                defer arena.deinit();
+                const atlas = try tile57.sprite.spritePatterns(arena.allocator(), symbols, fills, css, 1.0);
                 std.debug.print("{d}x{d}\n", .{ atlas.width, atlas.height });
             }
         }
@@ -407,15 +440,15 @@ command tile57_symbology_list {
         The items are sorted by ID. Each symbol, line style, and pattern has its ID and its description. Each symbol also has the extent of its drawing about its pivot, in mm. Each colour token has its description, its hex value, and its RGB value in each palette:
 
         ```json
-        {"px_per_mm": 2.83,
+        {"px_per_mm": 3.78,
          "symbols": [{"id": "BOYCAN11", "desc": "can buoy green", "bounds": [-3.04, -3.51, 3.44, 0.75]}],
          "linestyles": [{"id": "ACHARE51", "desc": "boundary of an anchorage area"}],
-         "patterns": [{"id": "DIAMOND1", "desc": "area of depth less than the safety contour"}],
+         "patterns": [{"id": "DIAMOND1", "desc": "area of depth less than the safety contour", "cell": [22.5, 43.13]}],
          "colors": {"day": [{"token": "CHBLK", "desc": "Chart black", "hex": "#000000", "rgb": [0, 0, 0]}],
                     "dusk": [], "night": []}}
         ```
 
-        `px_per_mm` is the number of px in one mm of an item at scale 1.
+        `px_per_mm` is the number of px in one mm of an item at scale 1. `cell` is the lattice cell of a pattern, in mm: the width and the height. A staggered lattice repeats after two rows, so its cell is two rows high. The cell in device px is `cell * px_per_mm * scale * pixel_ratio`. A pattern cell has a cap of 854 px on a side, so this size gives the largest scale of a pattern before a call to `tile57_symbology_png`.
     }
     code c {
         uint8_t *json = NULL;
@@ -466,14 +499,14 @@ command tile57_symbology_png {
             tile57_free(png);
     }
     returns {The PNG in `*out` and `*out_len`, or NULL and 0 for an unknown ID. Free it with `tile57_free`.}
-    status TILE57_ERR_BADARG {An argument is NULL; `kind` or `palette` is not a value of its enum; a number is not finite; `px_w` or `px_h` times `pixel_ratio` is not 1 to 4096; `pixel_ratio` is not above 0 and at most 16; `scale` is not above 0 and at most 64; `curve` is not -1 to 1; or `ground` is empty or longer than 16 bytes.}
+    status TILE57_ERR_BADARG {An argument is NULL; `kind` or `palette` is not a value of its enum; a number is not finite; `px_w` or `px_h` times `pixel_ratio` is not 1 to 4096; `pixel_ratio` is not above 0 and at most 16; `scale` is not above 0 and at most 64; `curve` is not -1 to 1; `ground` is empty or longer than 16 bytes; or the cell of a pattern is over 854 device px on a side at this scale and pixel ratio. The message of `err` names the field and its limit, or the pattern, its cell in px, and the cap, for example `the cell of pattern DIAMOND1 is 510 x 978 px; the cap is 854 px`.}
     status TILE57_ERR_RENDER {The drawing fails.}
     see {tile57_symbology_params_defaults tile57_symbology_list {tile57 sheet}}
     zig {
         function {tile57.symbology.png}
-        errors tile57.symbology.png {InvalidParams OutOfMemory RenderFailed}
+        errors tile57.symbology.png {InvalidParams OutOfMemory PatternTooLarge RenderFailed}
         synopsis {pub fn symbology.png(alloc: std.mem.Allocator, item: Item, p: Params) !?[]u8}
-        description {The call gives the PNG of the C function, or null for an unknown ID. `tile57.symbology.check` checks the parameters with the rules of the C function.}
+        description {The call gives the PNG of the C function, or null for an unknown ID. `tile57.symbology.check` checks the parameters with the rules of the C function. `PatternTooLarge`: the cell of the pattern is over `tile57.symbology.MAX_PATTERN_CELL_PX` (854) px on a side at this scale and pixel ratio. `tile57.symbology.fault(buf, item, p)` gives the text of `InvalidParams` and `PatternTooLarge`: the field and its limit, or the pattern, its cell in px, and the cap. `tile57.symbology.patternCell(id)` gives the cell in mm, and `patternCellPx(id, p)` gives it in device px.}
         code {
             fn buoy() !void {
                 const png = try tile57.symbology.png(gpa, .{ .kind = .symbol, .id = "BOYCAN11" }, .{ .scale = 2, .pivot = true }) orelse return;

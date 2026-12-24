@@ -8,6 +8,10 @@ const testing = std.testing;
 
 const sample = "bindings/go/testdata/US5MD1MC.000";
 
+test {
+    _ = @import("open_test.zig"); // each way to open a chart
+}
+
 fn testIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -85,7 +89,7 @@ test "bake.zip and bake.zipCharts bake a chart out of a zip" {
     defer arc.deinit();
     const one = try std.fs.path.join(a, &.{ dir, "one.pmtiles" });
     const none = try std.fs.path.join(a, &.{ dir, "none.pmtiles" });
-    const baked = tile57.bake.zipCharts(io, &arc, &.{ "ENC_ROOT/US5MD1MC/US5MD1MC.000", "ENC_ROOT/NOPE.000" }, &.{ one, none }, null, 1, null, null, null, false);
+    const baked = tile57.bake.zipCharts(io, &arc, &.{ "ENC_ROOT/US5MD1MC/US5MD1MC.000", "ENC_ROOT/NOPE.000" }, &.{ one, none }, null, 1, null, null, null, .{ .aux = false });
     try testing.expectEqual(@as(usize, 1), baked);
     try testing.expect(exists(io, one));
 }
@@ -251,6 +255,41 @@ test "render.mltTile draws a baked tile, and paints nothing for bytes that do no
     try testing.expectEqual(@as(usize, 0), Count.calls);
 }
 
+/// Counts the safety contour lines: a depth area strokes at priority 24.
+fn safetyStroke(_: ?*anyopaque, f: *const V.CFeature, _: *const V.CWorldRings, _: f32, _: f32, _: f32, _: V.CColor) callconv(.c) void {
+    if (f.display_priority == 24 and std.mem.eql(u8, std.mem.span(f.cls), "DEPARE")) Count.calls += 1;
+}
+
+test "one baked tile draws the safety contour of each mariner" {
+    const pm = (try tile57.bake.chartBytes(sample, null)) orelse return error.NoArchive;
+    defer tile57.freeBytes(pm);
+    var r = try tile57.pmtiles.Reader.init(testing.allocator, pm);
+    defer r.deinit();
+    // The tile of the depth contour of 9.1 m, between DRVAL1 5.4 and 9.1.
+    const z = 14;
+    const at = tile57.tile.lonLatToWorld(-76.4267287, 38.9394418);
+    const n: f64 = 1 << z;
+    const x: u32 = @intFromFloat(at[0] * n);
+    const y: u32 = @intFromFloat(at[1] * n);
+    const tile = (try r.getTile(testing.allocator, z, x, y)) orelse return error.NoTile;
+    defer testing.allocator.free(tile);
+
+    const none = struct {
+        fn fill(_: ?*anyopaque, _: *const V.CFeature, _: *const V.CWorldRings, _: V.CColor, _: c_int) callconv(.c) void {}
+        fn symbol(_: ?*anyopaque, _: *const V.CFeature, _: V.CWorldPt, _: *const V.CLocalRings, _: V.CColor, _: c_int, _: f32, _: V.CRotAlign) callconv(.c) void {}
+        fn text(_: ?*anyopaque, _: *const V.CFeature, _: V.CWorldPt, _: *const V.CLocalRings, _: V.CColor, _: V.CColor, _: f32, _: V.CRotAlign, _: i32) callconv(.c) void {}
+    };
+    const cb = V.CSurface{ .ctx = null, .fill_area = none.fill, .stroke_line = safetyStroke, .draw_symbol = none.symbol, .draw_text = none.text };
+    // 9.1 is the contour, and 7 has no contour, so the next deeper one shows.
+    // No depth of the chart is 60 m or more.
+    for ([_]f64{ 9.1, 7, 60 }, [_]bool{ true, true, false }) |safety, shows| {
+        const settings = tile57.render.resolve.Settings{ .safety_contour = safety };
+        Count.calls = 0;
+        try tile57.render.mltTile(tile, z, x, y, .day, &settings, &cb);
+        try testing.expectEqual(shows, Count.calls > 0);
+    }
+}
+
 test "style.fontCovers and style.labelFontCovers" {
     const font = tile57.render.font.notosans;
     try testing.expect(try tile57.style.fontCovers(testing.allocator, font, 'A'));
@@ -275,6 +314,218 @@ test "trimCaches runs with no scene built" {
     tile57.trimCaches();
 }
 
+const QueryClasses = struct {
+    var seen: [8][16]u8 = undefined;
+    var n: usize = 0;
+    fn onFeature(_: ?*anyopaque, cls: [*]const u8, cls_len: usize, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(.c) void {
+        if (n == seen.len or cls_len > 16) return;
+        @memset(&seen[n], 0);
+        @memcpy(seen[n][0..cls_len], cls[0..cls_len]);
+        n += 1;
+    }
+    fn has(name: []const u8) bool {
+        for (seen[0..n]) |s| if (std.mem.eql(u8, std.mem.sliceTo(&s, 0), name)) return true;
+        return false;
+    }
+};
+
+test "enc.Builder writes a cell that bakes, and the archive holds its features" {
+    const a = testing.allocator;
+    var b = try tile57.enc.Builder.init(a, .{ .dsnm = "TEST01.000", .isdt = "20261221", .params = .{ .cscl = 12000 } });
+    defer b.deinit();
+    _ = try b.point(try b.objectCode("LIGHTS"), .{ .lon = -76.48, .lat = 38.97 }, &.{
+        .{ .code = try b.attributeCode("COLOUR"), .value = "3" },
+        .{ .code = try b.attributeCode("VALNMR"), .value = "10" },
+    });
+    _ = try b.area(try b.objectCode("DEPARE"), &.{&.{
+        .{ .lon = -76.5, .lat = 38.9 }, .{ .lon = -76.4, .lat = 38.9 }, .{ .lon = -76.4, .lat = 39.0 },
+        .{ .lon = -76.5, .lat = 39.0 }, .{ .lon = -76.5, .lat = 38.9 },
+    }}, &.{ .{ .code = try b.attributeCode("DRVAL1"), .value = "5" }, .{ .code = try b.attributeCode("DRVAL2"), .value = "10" } });
+    _ = try b.area(try b.objectCode("M_COVR"), &.{&.{
+        .{ .lon = -76.5, .lat = 38.9 }, .{ .lon = -76.4, .lat = 38.9 }, .{ .lon = -76.4, .lat = 39.0 },
+        .{ .lon = -76.5, .lat = 39.0 }, .{ .lon = -76.5, .lat = 38.9 },
+    }}, &.{.{ .code = try b.attributeCode("CATCOV"), .value = "1" }});
+    const bytes = try b.write(a, null);
+    defer a.free(bytes);
+
+    const io = testIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "TEST01.000" });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+
+    const pm = (try tile57.bake.chartBytes(path, null)) orelse return error.NoArchive;
+    defer tile57.freeBytes(pm);
+    const chart = try tile57.Chart.openBytes(pm, .pmtiles, null);
+    defer chart.deinit();
+    const cb: tile57.render.query.QueryCb = .{ .ctx = null, .feature = &QueryClasses.onFeature };
+    QueryClasses.n = 0;
+    try chart.queryPoint(-76.48, 38.97, 15, &cb);
+    try testing.expect(QueryClasses.has("LIGHTS"));
+    try testing.expect(QueryClasses.has("DEPARE"));
+    // The control: a point outside the cell has no feature.
+    QueryClasses.n = 0;
+    try chart.queryPoint(-70.0, 30.0, 15, &cb);
+    try testing.expect(!QueryClasses.has("LIGHTS"));
+}
+
+test "Chart.queryFeatures gives the index of each feature, also with equal attributes" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = try tile57.enc.Builder.init(a, .{ .dsnm = "SAME01.000", .params = .{ .cscl = 12000 } });
+    defer b.deinit();
+    const obstrn = try b.objectCode("OBSTRN");
+    const attrs = [_]tile57.enc.Attr{ .{ .code = try b.attributeCode("VALSOU"), .value = "2" }, .{ .code = try b.attributeCode("WATLEV"), .value = "3" } };
+    // Features 0 and 1 are at one position, and feature 2 is away from them.
+    const here = tile57.enc.Point{ .lon = 10.005, .lat = 50.005 };
+    const there = tile57.enc.Point{ .lon = 10.015, .lat = 50.005 };
+    for ([_]tile57.enc.Point{ here, here, there }) |p| _ = try b.point(obstrn, p, &attrs);
+    _ = try b.area(try b.objectCode("M_COVR"), &.{&.{
+        .{ .lon = 10.0, .lat = 50.0 },  .{ .lon = 10.02, .lat = 50.0 }, .{ .lon = 10.02, .lat = 50.01 },
+        .{ .lon = 10.0, .lat = 50.01 }, .{ .lon = 10.0, .lat = 50.0 },
+    }}, &.{.{ .code = try b.attributeCode("CATCOV"), .value = "1" }});
+    const bytes = try b.write(a, null);
+    defer a.free(bytes);
+
+    const chart = try tile57.Chart.openBytes(bytes, .auto, null);
+    defer chart.deinit();
+    try expectObstructions(&.{ 0, 1 }, try chart.queryFeatures(arena, here.lon, here.lat, 15));
+    try expectObstructions(&.{2}, try chart.queryFeatures(arena, there.lon, there.lat, 15));
+    // The control: a point away from each obstruction.
+    try expectObstructions(&.{}, try chart.queryFeatures(arena, 10.01, 50.002, 15));
+
+    // An archive has no index: the two equal features give one hit.
+    const io = testIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(arena, &.{ try tmpPath(arena, &tmp), "SAME01.000" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    const pm = (try tile57.bake.chartBytes(path, null)) orelse return error.NoArchive;
+    defer tile57.freeBytes(pm);
+    const baked = try tile57.Chart.openBytes(pm, .pmtiles, null);
+    defer baked.deinit();
+    try expectObstructions(&.{null}, try baked.queryFeatures(arena, here.lon, here.lat, 15));
+}
+
+test "Chart.queryFeaturesWith gives the soundings of a feature, and finds one past its SCAMIN" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = try tile57.enc.Builder.init(a, .{ .dsnm = "DEEP01.000", .params = .{ .cscl = 12000 } });
+    defer b.deinit();
+    _ = try b.soundings(&.{ .{ 10.005, 50.005, 4.7 }, .{ 10.006, 50.005, 12 } }, &.{
+        .{ .code = try b.attributeCode("SCAMIN"), .value = "10000" },
+        .{ .code = try b.attributeCode("QUASOU"), .value = "4" },
+    });
+    const bytes = try b.write(a, null);
+    defer a.free(bytes);
+    const chart = try tile57.Chart.openBytes(bytes, .auto, null);
+    defer chart.deinit();
+
+    const hits = try chart.queryFeatures(arena, 10.005, 50.005, 15);
+    try testing.expectEqual(1, hits.len);
+    try testing.expectEqual(18, hits[0].display_priority);
+    var at_point: usize = 0;
+    for (hits[0].soundings) |s| if (s.hit) {
+        at_point += 1;
+        try testing.expectApproxEqAbs(4.7, s.depth_m, 1e-6);
+        try testing.expect(s.low_acc and !s.swept);
+    };
+    try testing.expectEqual(1, at_point);
+    // At a small scale the SCAMIN hides the soundings, and the option finds them.
+    try testing.expectEqual(0, (try chart.queryFeatures(arena, 10.005, 50.005, 13)).len);
+    try testing.expectEqual(1, (try chart.queryFeaturesWith(arena, 10.005, 50.005, 13, .{ .ignore_scamin = true })).len);
+}
+
+test "Chart.queryFeaturesWith at the zoom of a map hides a feature at the scale of its latitude" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = try tile57.enc.Builder.init(a, .{ .dsnm = "MAPS01.000", .params = .{ .cscl = 12000 } });
+    defer b.deinit();
+    _ = try b.point(try b.objectCode("BOYSPP"), .{ .lon = 10.005, .lat = 60.005 }, &.{
+        .{ .code = try b.attributeCode("BOYSHP"), .value = "4" },
+        .{ .code = try b.attributeCode("SCAMIN"), .value = "22000" },
+    });
+    const bytes = try b.write(a, null);
+    defer a.free(bytes);
+    const chart = try tile57.Chart.openBytes(bytes, .auto, null);
+    defer chart.deinit();
+    const Case = struct { denom: f64, want: usize };
+    for ([_]Case{ .{ .denom = 21999, .want = 1 }, .{ .denom = 22000, .want = 1 }, .{ .denom = 22100, .want = 0 } }) |c| {
+        const zoom = tile57.style.scaminDisplayZoom(c.denom, 60.005);
+        const hits = try chart.queryFeaturesWith(arena, 10.005, 60.005, zoom, .{ .map = true });
+        try testing.expectEqual(c.want, hits.len);
+        if (hits.len > 0) try testing.expect(!hits[0].parts.line);
+    }
+}
+
+test "Chart.queryFeaturesWith follows the safety contour: a danger in safe water has no SCAMIN" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = try tile57.enc.Builder.init(a, .{ .dsnm = "SAFE01.000", .params = .{ .cscl = 12000 } });
+    defer b.deinit();
+    // A danger at 2 m over water from 20 m, with a SCAMIN of 1:21,999.
+    const danger = tile57.enc.Point{ .lon = 10.01, .lat = 50.005 };
+    _ = try b.point(try b.objectCode("OBSTRN"), danger, &.{
+        .{ .code = try b.attributeCode("VALSOU"), .value = "2" },
+        .{ .code = try b.attributeCode("WATLEV"), .value = "3" },
+        .{ .code = try b.attributeCode("SCAMIN"), .value = "21999" },
+    });
+    _ = try b.area(try b.objectCode("DEPARE"), &.{&.{
+        .{ .lon = 10.0, .lat = 50.0 },  .{ .lon = 10.02, .lat = 50.0 }, .{ .lon = 10.02, .lat = 50.01 },
+        .{ .lon = 10.0, .lat = 50.01 }, .{ .lon = 10.0, .lat = 50.0 },
+    }}, &.{
+        .{ .code = try b.attributeCode("DRVAL1"), .value = "20" },
+        .{ .code = try b.attributeCode("DRVAL2"), .value = "30" },
+    });
+    const bytes = try b.write(a, null);
+    defer a.free(bytes);
+    var cell = try tile57.formats.s57.parseCell(a, bytes);
+    defer cell.deinit();
+    const chart = try tile57.Chart.openBytes(bytes, .auto, null);
+    defer chart.deinit();
+
+    // With a safety contour of 10 m the danger is in safe water, and it shows at each
+    // scale. With 30 m it is in shallow water, and its SCAMIN is its smallest scale.
+    // Zoom 15 is about 1:17,000, and zoom 12 about 1:136,000.
+    for ([_]struct { contour: f64, zoom: f64, shows: bool }{
+        .{ .contour = 10, .zoom = 15, .shows = true },
+        .{ .contour = 10, .zoom = 12, .shows = true },
+        .{ .contour = 10, .zoom = 8, .shows = true },
+        .{ .contour = 30, .zoom = 15, .shows = true },
+        .{ .contour = 30, .zoom = 12, .shows = false },
+    }) |c| {
+        errdefer std.debug.print("safety contour {d}, zoom {d}\n", .{ c.contour, c.zoom });
+        const streams = try tile57.portray.cell(arena, &cell, "", .{ .safety_contour = c.contour });
+        const hits = try chart.queryFeaturesWith(arena, danger.lon, danger.lat, c.zoom, .{
+            .view = .{ .streams = streams, .safety_contour = c.contour },
+        });
+        try expectObstructions(if (c.shows) &.{0} else &.{}, hits);
+    }
+}
+
+fn expectObstructions(want: []const ?u32, hits: []const tile57.Chart.QueryHit) !void {
+    var n: usize = 0;
+    for (hits) |h| {
+        if (!std.mem.eql(u8, h.class, "OBSTRN")) continue;
+        try testing.expect(n < want.len);
+        try testing.expectEqual(want[n], h.feature);
+        try testing.expect(std.mem.indexOf(u8, h.attrs_json, "VALSOU") != null);
+        n += 1;
+    }
+    try testing.expectEqual(want.len, n);
+}
+
 test "symbology.list gives every kind of item" {
     const gpa = std.testing.allocator;
     const json = try tile57.symbology.list(gpa);
@@ -286,7 +537,7 @@ test "symbology.list gives every kind of item" {
     try std.testing.expect(o.get("linestyles").?.array.items.len > 50);
     try std.testing.expect(o.get("patterns").?.array.items.len > 20);
     try std.testing.expect(o.get("colors").?.object.get("night").?.array.items.len > 60);
-    try std.testing.expect(o.get("px_per_mm").?.float > 0);
+    try std.testing.expect(jsonNumber(o.get("px_per_mm").?) > 0);
     const rgb = o.get("colors").?.object.get("day").?.array.items[0].object.get("rgb").?;
     try std.testing.expectEqual(@as(usize, 3), rgb.array.items.len);
 }
@@ -309,4 +560,408 @@ test "symbology.png draws each kind, and gives null for an unknown ID" {
     }
     try std.testing.expect((try tile57.symbology.png(gpa, .{ .kind = .symbol, .id = "NOSUCH99" }, .{})) == null);
     try std.testing.expectError(error.InvalidParams, tile57.symbology.png(gpa, .{ .kind = .pattern, .id = "DIAMOND1" }, .{ .scale = std.math.inf(f64) }));
+}
+
+test "symbology.png draws a line style at its length, whatever the box" {
+    const gpa = std.testing.allocator;
+    const line = tile57.symbology.Item{ .kind = .linestyle, .id = "ACHARE51" };
+    // The box less its margin of 12 px on each side is 300 px wide.
+    const chord = (try tile57.symbology.png(gpa, line, .{ .px_w = 324, .px_h = 100 })).?;
+    defer gpa.free(chord);
+    const length = (try tile57.symbology.png(gpa, line, .{ .px_w = 324, .px_h = 100, .length_px = 300 })).?;
+    defer gpa.free(length);
+    try std.testing.expectEqualSlices(u8, chord, length);
+    // A shorter line in the same box is another picture.
+    const short = (try tile57.symbology.png(gpa, line, .{ .px_w = 324, .px_h = 100, .length_px = 200 })).?;
+    defer gpa.free(short);
+    try std.testing.expect(!std.mem.eql(u8, chord, short));
+    // A line longer than the box is drawn at the size of the box.
+    const long = (try tile57.symbology.png(gpa, line, .{ .px_w = 324, .px_h = 100, .length_px = 900 })).?;
+    defer gpa.free(long);
+    try std.testing.expectEqualSlices(u8, chord, long);
+}
+
+test "symbology.png draws each line style in a box smaller than its margins" {
+    const gpa = std.testing.allocator;
+    const json = try tile57.symbology.list(gpa);
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("linestyles").?.array.items) |line| {
+        const item = tile57.symbology.Item{ .kind = .linestyle, .id = line.object.get("id").?.string };
+        for ([_][2]u32{ .{ 28, 18 }, .{ 2, 2 }, .{ 240, 8 }, .{ 8, 240 } }) |box| {
+            const png = (try tile57.symbology.png(gpa, item, .{ .px_w = box[0], .px_h = box[1] })).?;
+            gpa.free(png);
+        }
+    }
+}
+
+test "symbology.png tells an unknown pattern from a pattern cell over the cap" {
+    const gpa = std.testing.allocator;
+    const sym = tile57.symbology;
+    try std.testing.expect((try sym.png(gpa, .{ .kind = .pattern, .id = "NOSUCH99" }, .{})) == null);
+    const cases = [_]struct { id: []const u8, scale: f64, cell: [2]u32 }{
+        .{ .id = "DIAMOND1", .scale = 6, .cell = .{ 510, 978 } },
+        .{ .id = "AIRARE02", .scale = 3, .cell = .{ 434, 862 } },
+    };
+    for (cases) |cs| {
+        const item = sym.Item{ .kind = .pattern, .id = cs.id };
+        const p = sym.Params{ .px_w = 296, .px_h = 296, .scale = cs.scale };
+        try std.testing.expectError(error.PatternTooLarge, sym.png(gpa, item, p));
+        try std.testing.expectEqual(cs.cell, sym.patternCellPx(cs.id, p).?);
+        var buf: [256]u8 = undefined;
+        const text = sym.fault(&buf, item, p).?;
+        try std.testing.expect(std.mem.indexOf(u8, text, cs.id) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "854 px") != null);
+        // The control: one scale step below, the pattern draws.
+        const ok = (try sym.png(gpa, item, .{ .px_w = 296, .px_h = 296, .scale = cs.scale - 1 })).?;
+        gpa.free(ok);
+        try std.testing.expect(sym.fault(&buf, item, .{ .scale = cs.scale - 1 }) == null);
+    }
+    // The fault of a parameter names the field and its limit.
+    var buf: [256]u8 = undefined;
+    const box = sym.Item{ .kind = .symbol, .id = "BOYCAN11" };
+    try std.testing.expectEqualStrings("the width px_w is 4097 px; it must be 1 to 4096 px", sym.fault(&buf, box, .{ .px_w = 4097, .px_h = 10 }).?);
+    try std.testing.expectEqualStrings("px_w * pixel_ratio is 8192 px; it must be 1 to 4096 px", sym.fault(&buf, box, .{ .px_w = 2048, .px_h = 2048, .pixel_ratio = 4 }).?);
+    try std.testing.expect(sym.fault(&buf, box, .{}) == null);
+}
+
+/// A number of a JSON text. A whole number has no decimal point in the text,
+/// so the parser gives it as an integer.
+fn jsonNumber(v: std.json.Value) f64 {
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |x| x,
+        else => unreachable,
+    };
+}
+
+test "symbology.png of each pattern gives a picture or PatternTooLarge, as the list predicts" {
+    const gpa = std.testing.allocator;
+    const sym = tile57.symbology;
+    const json = try sym.list(gpa);
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    const px_per_mm = jsonNumber(parsed.value.object.get("px_per_mm").?);
+    const patterns = parsed.value.object.get("patterns").?.array.items;
+    try std.testing.expectEqual(@as(usize, 25), patterns.len);
+    var too_large: usize = 0;
+    for (patterns) |e| {
+        const id = e.object.get("id").?.string;
+        const cell = e.object.get("cell").?.array.items;
+        const big = @max(jsonNumber(cell[0]), jsonNumber(cell[1]));
+        try std.testing.expect(big > 0);
+        for ([_]f64{ 1, 2, 4 }) |ratio| {
+            var first_fail: ?f64 = null;
+            for (1..7) |si| {
+                const scale: f64 = @floatFromInt(si);
+                // A small box: the box has no effect on the cell.
+                const p = sym.Params{ .px_w = 24, .px_h = 24, .pixel_ratio = ratio, .scale = scale };
+                const c = sym.patternCellPx(id, p).?;
+                const over = @max(c[0], c[1]) > sym.MAX_PATTERN_CELL_PX;
+                if (sym.png(gpa, .{ .kind = .pattern, .id = id }, p)) |got| {
+                    const bytes = got.?;
+                    defer gpa.free(bytes);
+                    try std.testing.expect(!over);
+                    try std.testing.expect(std.mem.startsWith(u8, bytes, "\x89PNG"));
+                } else |err| {
+                    try std.testing.expectEqual(error.PatternTooLarge, err);
+                    try std.testing.expect(over);
+                    too_large += 1;
+                    if (first_fail == null) first_fail = scale;
+                }
+            }
+            // The list predicts the first scale that fails at ratio 1.
+            if (ratio == 1) {
+                var predicted: ?f64 = null;
+                for (1..7) |si| {
+                    const scale: f64 = @floatFromInt(si);
+                    if (predicted == null and @round(big * px_per_mm * scale) > @as(f64, @floatFromInt(sym.MAX_PATTERN_CELL_PX))) predicted = scale;
+                }
+                try std.testing.expectEqual(predicted, first_fail);
+            }
+        }
+    }
+    try std.testing.expect(too_large > 0);
+}
+
+/// A light over a depth area, with the colour and the sector limits given.
+fn lightChart(a: std.mem.Allocator, colour: []const u8, sectr1: []const u8, sectr2: []const u8) !tile57.enc.Builder {
+    const json = try std.fmt.allocPrint(a,
+        \\{{"description":1,"name":"TS5LIGHT","scale":12000,"features":[
+        \\{{"id":"d1","class":"DEPARE","prim":"area","geometry":[[[-76.6,38.8],[-76.4,38.8],[-76.4,39.0],[-76.6,39.0],[-76.6,38.8]]],"attrs":{{"DRVAL1":"3","DRVAL2":"5"}}}},
+        \\{{"id":"l1","class":"LIGHTS","prim":"point","geometry":[[-76.49,38.905]],"attrs":{{"COLOUR":"{s}","LITCHR":"2","SIGPER":"4","SECTR1":"{s}","SECTR2":"{s}","VALNMR":"9"}}}}]}}
+    , .{ colour, sectr1, sectr2 });
+    return (try tile57.enc.Description.parse(a, json, null)).builder(testing.allocator, null);
+}
+
+test "portray.png draws a light, and a changed colour or sector changes the picture" {
+    tile57.portray.setQuiet(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: tile57.portray.PngParams = .{ .px_w = 200, .px_h = 160, .pixel_ratio = 2, .ground = "DEPMS", .draw = &.{1} };
+    const cases = [_][3][]const u8{ .{ "3", "45", "135" }, .{ "4", "45", "135" }, .{ "3", "90", "270" } };
+    var pics: [cases.len][]const u8 = undefined;
+    for (cases, &pics) |c, *pic| {
+        var b = try lightChart(a, c[0], c[1], c[2]);
+        defer b.deinit();
+        pic.* = try tile57.portray.png(a, b.cell(), p);
+        try testing.expectEqualStrings("\x89PNG", pic.*[0..4]);
+        // The IHDR has the size in device px.
+        try testing.expectEqual(@as(u32, 400), std.mem.readInt(u32, pic.*[16..20], .big));
+        try testing.expectEqual(@as(u32, 320), std.mem.readInt(u32, pic.*[20..24], .big));
+    }
+    try testing.expect(!std.mem.eql(u8, pics[0], pics[1]));
+    try testing.expect(!std.mem.eql(u8, pics[0], pics[2]));
+
+    // The controls: the same input gives the same bytes, and the picture
+    // with no light differs.
+    var b = try lightChart(a, "3", "45", "135");
+    defer b.deinit();
+    try testing.expectEqualSlices(u8, pics[0], try tile57.portray.png(a, b.cell(), p));
+    var none = p;
+    none.draw = &.{};
+    none.at = .{ -76.49, 38.905 };
+    const ground = try tile57.portray.png(a, b.cell(), none);
+    try testing.expect(!std.mem.eql(u8, pics[0], ground));
+    // The light draws below the zoom range of its chart too.
+    var far = p;
+    far.zoom = 5;
+    none.zoom = 5;
+    try testing.expect(!std.mem.eql(u8, try tile57.portray.png(a, b.cell(), far), try tile57.portray.png(a, b.cell(), none)));
+}
+
+test "portray.png names the field of a bad parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try lightChart(a, "3", "45", "135");
+    defer b.deinit();
+    const Case = struct { p: tile57.portray.PngParams, text: []const u8 };
+    for ([_]Case{
+        .{ .p = .{ .ground = "NOPE" }, .text = "ground: unknown colour token \"NOPE\"" },
+        .{ .p = .{ .px_w = 0 }, .text = "px_w * pixel_ratio is 0 px; it must be 1 to 4096 px" },
+        .{ .p = .{ .pixel_ratio = 13 }, .text = "pixel_ratio is 13; it must be above 0 and at most 12" },
+        .{ .p = .{ .zoom = 23 }, .text = "zoom is 23; it must be from 0 to 22" },
+        .{ .p = .{ .at = .{ 181, 0 } }, .text = "at: the longitude 181 is outside -180 to 180" },
+        .{ .p = .{ .draw = &.{2} }, .text = "draw: no feature 2; the chart has 2" },
+    }) |c| {
+        var buf: [160]u8 = undefined;
+        try testing.expectEqualStrings(c.text, tile57.portray.pngFault(&buf, c.p, 2).?);
+        try testing.expectError(error.InvalidParams, tile57.portray.png(a, b.cell(), c.p));
+    }
+    var buf: [160]u8 = undefined;
+    try testing.expect(tile57.portray.pngFault(&buf, .{ .ground = "DEPMS" }, 2) == null);
+}
+
+test "portray.marinerContext gives the settings of the mariner to the rules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const d = try tile57.portray.marinerContext(arena.allocator(), .{});
+    try testing.expectEqual(@as(f64, 10), d.safety_contour);
+    try testing.expect(!d.simplified_symbols and !d.plain_boundaries and d.four_shades);
+    try testing.expectEqualStrings("eng", d.preferred_language);
+    const c = try tile57.portray.marinerContext(arena.allocator(), .{ .safety_contour = 5, .simplified_points = true, .boundary_style = .plain, .four_shade_water = false, .show_full_sector_lines = true, .preferred_language = "fra" });
+    try testing.expectEqual(@as(f64, 5), c.safety_contour);
+    try testing.expect(c.simplified_symbols and c.plain_boundaries and !c.four_shades and c.full_light_lines);
+    try testing.expectEqualStrings("fra", c.preferred_language);
+}
+
+/// One drawing of a tile, in paint order.
+const Drawn = struct {
+    kind: enum { fill, pattern, line, symbol, text },
+    class: []const u8,
+    /// The symbol, the pattern, or the text. Empty for a fill and a line.
+    name: []const u8,
+    priority: i32,
+    dashed: bool = false,
+};
+
+const Recorder = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList(Drawn) = .empty,
+
+    fn add(ctx: ?*anyopaque, f: *const V.CFeature, d: Drawn) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx.?));
+        var out = d;
+        out.class = self.a.dupe(u8, std.mem.span(f.cls)) catch unreachable;
+        out.name = self.a.dupe(u8, d.name) catch unreachable;
+        out.priority = f.display_priority;
+        self.list.append(self.a, out) catch unreachable;
+    }
+    fn fill(ctx: ?*anyopaque, f: *const V.CFeature, _: *const V.CWorldRings, _: V.CColor, _: c_int) callconv(.c) void {
+        add(ctx, f, .{ .kind = .fill, .class = "", .name = "", .priority = 0 });
+    }
+    fn stroke(ctx: ?*anyopaque, f: *const V.CFeature, _: *const V.CWorldRings, _: f32, on: f32, _: f32, _: V.CColor) callconv(.c) void {
+        add(ctx, f, .{ .kind = .line, .class = "", .name = "", .priority = 0, .dashed = on > 0 });
+    }
+    fn outline(_: ?*anyopaque, _: *const V.CFeature, _: V.CWorldPt, _: *const V.CLocalRings, _: V.CColor, _: c_int, _: f32, _: V.CRotAlign) callconv(.c) void {}
+    fn glyphs(_: ?*anyopaque, _: *const V.CFeature, _: V.CWorldPt, _: *const V.CLocalRings, _: V.CColor, _: V.CColor, _: f32, _: V.CRotAlign, _: i32) callconv(.c) void {}
+    fn sprite(ctx: ?*anyopaque, f: *const V.CFeature, name: [*]const u8, len: usize, _: V.CWorldPt, _: f32, _: V.CRotAlign, _: f32, _: f32) callconv(.c) void {
+        add(ctx, f, .{ .kind = .symbol, .class = "", .name = name[0..len], .priority = 0 });
+    }
+    fn pattern(ctx: ?*anyopaque, f: *const V.CFeature, name: [*]const u8, len: usize, _: *const V.CWorldRings) callconv(.c) void {
+        add(ctx, f, .{ .kind = .pattern, .class = "", .name = name[0..len], .priority = 0 });
+    }
+    fn string(ctx: ?*anyopaque, f: *const V.CFeature, _: V.CWorldPt, _: f32, _: f32, s: [*]const u8, len: usize, _: f32, _: f32, _: V.CRotAlign, _: V.CColor, _: V.CColor, _: i32, _: i32) callconv(.c) void {
+        add(ctx, f, .{ .kind = .text, .class = "", .name = s[0..len], .priority = 0 });
+    }
+
+    /// The place in the paint order of the first drawing of `class` with this
+    /// kind and name, or null.
+    fn find(self: *const Recorder, class: []const u8, kind: @FieldType(Drawn, "kind"), name: []const u8) ?usize {
+        for (self.list.items, 0..) |d, i| {
+            if (d.kind == kind and std.mem.eql(u8, d.class, class) and std.mem.eql(u8, d.name, name)) return i;
+        }
+        return null;
+    }
+};
+
+/// The drawings of a small baked chart: a depth area of 0 to 5 m, and on it one
+/// object of each case below. The safety contour is 10 m.
+fn drawnOnShallowWater(arena: std.mem.Allocator, mariner: tile57.render.resolve.Settings) !Recorder {
+    const Pt = tile57.enc.Point;
+    const Attr = tile57.enc.Attr;
+    const box = struct {
+        fn at(x: f64, y: f64, w: f64) [5]Pt {
+            const l = 10.005 + x * 0.001;
+            const b = 50.004 + y * 0.001;
+            const d = w * 0.001;
+            return .{ .{ .lon = l, .lat = b }, .{ .lon = l + d, .lat = b }, .{ .lon = l + d, .lat = b + d }, .{ .lon = l, .lat = b + d }, .{ .lon = l, .lat = b } };
+        }
+    }.at;
+    var b = try tile57.enc.Builder.init(arena, .{ .dsnm = "PRIO01.000", .params = .{ .cscl = 12000 } });
+    // The zone is before the depth area: the order of the file does not count.
+    _ = try b.area(try b.objectCode("EXEZNE"), &.{&box(0, 0, 1)}, &.{});
+    // SQUARE has no S-101 class, and M_HOPA is a meta object with none.
+    const SQUARE: u16 = 131;
+    _ = try b.area(SQUARE, &.{&box(1.2, 0, 1)}, &.{});
+    _ = try b.line(SQUARE, &.{ .{ .lon = 10.0075, .lat = 50.004 }, .{ .lon = 10.0085, .lat = 50.004 } }, &.{});
+    _ = try b.area(try b.objectCode("M_HOPA"), &.{&box(0.2, 0.2, 2)}, &.{});
+    _ = try b.area(try b.objectCode("M_NSYS"), &.{&box(0, 1.2, 1)}, &.{
+        Attr{ .code = try b.attributeCode("MARSYS"), .value = "2" },
+        Attr{ .code = try b.attributeCode("ORIENT"), .value = "45" },
+    });
+    _ = try b.area(try b.objectCode("M_NSYS"), &.{&box(1.2, 1.2, 1)}, &.{Attr{ .code = try b.attributeCode("MARSYS"), .value = "1" }});
+    _ = try b.point(try b.objectCode("NEWOBJ"), .{ .lon = 10.0082, .lat = 50.0055 }, &.{
+        Attr{ .code = try b.attributeCode("SYMINS"), .value = "SY(BRTHNO01);SY(BCNCAR01);TX('V-AIS',3,2,2,'15110',2,0,CHMGD,11)" },
+    });
+    // A virtual aid has the same drawing, and a class name of S-57 UOC table 12.6.
+    _ = try b.point(try b.objectCode("NEWOBJ"), .{ .lon = 10.0072, .lat = 50.0055 }, &.{
+        Attr{ .code = try b.attributeCode("CLSNAM"), .value = "Virtual AtoN, East Cardinal" },
+        Attr{ .code = try b.attributeCode("SYMINS"), .value = "SY(BRTHNO01);SY(BCNCAR02);TX('V-AIS',3,2,2,'15110',2,0,CHMGD,11)" },
+        Attr{ .code = try b.attributeCode("INFORM"), .value = "Virtual AIS AtoN, East Cardinal" },
+    });
+    for ([_][]const u8{ "DEPARE", "M_COVR" }) |class| _ = try b.area(try b.objectCode(class), &.{&box(-1, -1, 6)}, if (class[0] == 'D') &.{
+        Attr{ .code = try b.attributeCode("DRVAL1"), .value = "0" },
+        Attr{ .code = try b.attributeCode("DRVAL2"), .value = "5" },
+    } else &.{Attr{ .code = try b.attributeCode("CATCOV"), .value = "1" }});
+    const io = testIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(arena, &.{ try tmpPath(arena, &tmp), "PRIO01.000" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try b.write(arena, null) });
+    const pm = (try tile57.bake.chartBytes(path, null)) orelse return error.NoArchive;
+    defer tile57.freeBytes(pm);
+    var r = try tile57.pmtiles.Reader.init(arena, pm);
+    const z = 14;
+    const n: f64 = 1 << z;
+    const at = tile57.tile.lonLatToWorld(10.0062, 50.0052);
+    const x: u32 = @intFromFloat(at[0] * n);
+    const y: u32 = @intFromFloat(at[1] * n);
+    const tile = (try r.getTile(arena, z, x, y)) orelse return error.NoTile;
+
+    var rec = Recorder{ .a = arena };
+    var settings = mariner;
+    settings.safety_contour = 10;
+    settings.display_other = true;
+    const cb = V.CSurface{ .ctx = &rec, .fill_area = Recorder.fill, .stroke_line = Recorder.stroke, .draw_symbol = Recorder.outline, .draw_text = Recorder.glyphs, .draw_sprite = Recorder.sprite, .draw_pattern = Recorder.pattern, .draw_text_str = Recorder.string };
+    try tile57.render.mltTile(tile, z, x, y, .day, &settings, &cb);
+    return rec;
+}
+
+test "the fill of shallow water is under a zone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const rec = try drawnOnShallowWater(arena.allocator(), .{});
+    const water = rec.find("DEPARE", .fill, "") orelse return error.NoFill;
+    try testing.expectEqual(@as(i32, 3), rec.list.items[water].priority);
+    const zone = rec.find("EXEZNE", .line, "") orelse return error.NoZone;
+    try testing.expect(zone > water);
+}
+
+test "the shallow water pattern shows when the mariner turns it on" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |on| {
+        const rec = try drawnOnShallowWater(arena.allocator(), .{ .shallow_pattern = on });
+        const water = rec.find("DEPARE", .fill, "") orelse return error.NoFill;
+        const pattern = rec.find("DEPARE", .pattern, "DIAMOND1");
+        try testing.expectEqual(on, pattern != null);
+        // S-101 SEABED01: the pattern has priority 9, and the fill keeps 3.
+        try testing.expectEqual(@as(i32, 3), rec.list.items[water].priority);
+        if (pattern) |i| try testing.expectEqual(@as(i32, 9), rec.list.items[i].priority);
+    }
+}
+
+test "a line and an area of an unknown class have their line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |plain| {
+        const rec = try drawnOnShallowWater(arena.allocator(), .{ .boundary_style = if (plain) .plain else .symbolized });
+        // S-101 Default: priority 15, and the question mark on the area alone.
+        var lines: usize = 0;
+        var marks: usize = 0;
+        for (rec.list.items) |d| {
+            if (!std.mem.eql(u8, d.class, "SQUARE")) continue;
+            if (d.kind == .line) lines += 1;
+            if (d.kind == .symbol and std.mem.eql(u8, d.name, "QUESMRK1")) marks += 1;
+            try testing.expectEqual(@as(i32, 15), d.priority);
+        }
+        try testing.expect(lines >= 2);
+        try testing.expectEqual(@as(usize, 1), marks);
+        // A meta object with no S-101 class has no mark.
+        for (rec.list.items) |d| try testing.expect(!std.mem.eql(u8, d.class, "M_HOPA"));
+    }
+}
+
+test "a direction of buoyage has its arrow and its limit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |plain| {
+        const rec = try drawnOnShallowWater(arena.allocator(), .{ .boundary_style = if (plain) .plain else .symbolized });
+        // S-101 LocalDirectionOfBuoyage: the arrow of IALA B, and priority 12.
+        const arrow = rec.find("M_NSYS", .symbol, "DIRBOYB1") orelse return error.NoArrow;
+        try testing.expectEqual(@as(i32, 12), rec.list.items[arrow].priority);
+        const limit = rec.find("M_NSYS", .line, "") orelse return error.NoLimit;
+        // The dashes of the symbolized limit are lines of their own.
+        try testing.expectEqual(plain, rec.list.items[limit].dashed);
+        // The area with no ORIENT shows only with the limits of the meta objects.
+        try testing.expectEqual(null, rec.find("M_NSYS", .symbol, "EMMARS01"));
+    }
+}
+
+test "a virtual aid has the S-101 symbol of its type, and not the drawing of the chart" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const rec = try drawnOnShallowWater(arena.allocator(), .{});
+    const water = rec.find("DEPARE", .fill, "") orelse return error.NoFill;
+    const aid = rec.find("NEWOBJ", .symbol, "VATON02") orelse return error.NoAid;
+    try testing.expect(aid > water);
+    for ([_][]const u8{ "BCNCAR02", "VATON00", "INFORM01" }) |name|
+        try testing.expectEqual(null, rec.find("NEWOBJ", .symbol, name));
+}
+
+test "each symbol of a SYMINS is over the water" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const rec = try drawnOnShallowWater(arena.allocator(), .{});
+    const water = rec.find("DEPARE", .fill, "") orelse return error.NoFill;
+    for ([_][]const u8{ "BRTHNO01", "BCNCAR01" }) |name| {
+        const i = rec.find("NEWOBJ", .symbol, name) orelse return error.NoSymins;
+        try testing.expect(i > water);
+    }
+    try testing.expect(rec.find("NEWOBJ", .text, "V-AIS") != null);
 }

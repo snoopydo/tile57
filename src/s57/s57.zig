@@ -23,6 +23,12 @@ pub const numcast = @import("numcast");
 pub const catalog = @import("catalog.zig");
 pub const catalog_s101 = @import("catalog_s101.zig");
 pub const decode = @import("decode.zig");
+/// The writer of base cells: the inverse of `parseCell`.
+pub const write = @import("write.zig");
+/// The cell description: a small chart in JSON, written as a base cell.
+pub const describe = @import("describe.zig");
+pub const safety = @import("safety.zig");
+pub const danger = @import("danger.zig");
 const iso = iso8211;
 
 // Geographic coordinate stored in S-57's native integer ×1e7 units (lon ±1.8e9,
@@ -499,6 +505,21 @@ pub const FeatureRef = struct {
     comt: []const u8 = "", // FFPT COMT free-text comment
 };
 
+/// A long name (LNAM = AGEN+FIDN+FIDS, in the foidKey packing) as GDAL's
+/// S-57 driver writes it: 16 upper-case hex digits, AGEN(4) FIDN(8) FIDS(4).
+pub fn lnamHex(key: u64) [16]u8 {
+    var buf: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&buf, "{X:0>4}{X:0>8}{X:0>4}", .{ key >> 48, (key >> 16) & 0xffff_ffff, key & 0xffff }) catch unreachable;
+    return buf;
+}
+
+test "lnamHex matches the GDAL form" {
+    // AGEN 550 (0x0226), FIDN 0x000263DC, FIDS 1, as US5MD1MC carries them.
+    const key = (@as(u64, 0x0226) << 48) | (@as(u64, 0x000263DC) << 16) | 1;
+    try std.testing.expectEqualStrings("0226000263DC0001", &lnamHex(key));
+    try std.testing.expectEqualStrings("0000000000000000", &lnamHex(0));
+}
+
 /// One VRPT pointer. The full list is retained so a VRPC-controlled partial modify
 /// (.001+ update) is an indexed insert/delete/modify, not a wholesale replace.
 pub const VPtr = struct { rcid: u32, topi: u8 }; // TOPI 1=begin, 2=end, 3=left, 4=right
@@ -518,16 +539,25 @@ pub const VectorRecord = struct {
 pub const ATTR_DRVAL1: u16 = 87;
 pub const ATTR_DRVAL2: u16 = 88;
 pub const ATTR_VALSOU: u16 = 179;
+pub const ATTR_CATWRK: u16 = 71; // category of wreck (1 non-dangerous) -> defaultClearanceDepth
+pub const ATTR_EXPSOU: u16 = 93; // exposition of sounding against the depth area -> defaultClearanceDepth
+pub const ATTR_WATLEV: u16 = 187; // water level effect -> defaultClearanceDepth
 pub const ATTR_VALDCO: u16 = 174;
 pub const ATTR_QUASOU: u16 = 125; // quality of sounding measurement -> SNDFRM04 low-accuracy ring (3,4,5,8,9)
 pub const ATTR_TECSOU: u16 = 156; // technique of sounding measurement -> SNDFRM04 swept B1 (4,18)
 pub const ATTR_STATUS: u16 = 149; // status -> SNDFRM04 low-accuracy ring when existence-doubtful (18)
 pub const ATTR_OBJNAM: u16 = 116;
 pub const ATTR_NOBJNM: u16 = 301; // object name in national language (NATF)
+pub const ATTR_NINFOM: u16 = 300; // information text in national language (NATF)
+pub const ATTR_NTXTDS: u16 = 304; // external text-file name in national language (NATF)
 pub const ATTR_INFORM: u16 = 102; // information text -> `information` complex .text (ProcessNauticalInformation VG 90020)
 pub const ATTR_TXTDSC: u16 = 158; // external text-file name -> `information` complex .fileReference (VG 90021)
 pub const ATTR_CATZOC: u16 = 72; // M_QUAL category of zone of confidence
 pub const ATTR_SOUACC: u16 = 144; // sounding accuracy -> M_QUAL verticalUncertainty override (S-65 §2.2.3.1)
+pub const ATTR_DATEND: u16 = 85; // date end -> fixedDateRange.dateEnd
+pub const ATTR_DATSTA: u16 = 86; // date start -> fixedDateRange.dateStart
+pub const ATTR_PEREND: u16 = 118; // periodic date end -> periodicDateRange.dateEnd
+pub const ATTR_PERSTA: u16 = 119; // periodic date start -> periodicDateRange.dateStart
 pub const ATTR_SUREND: u16 = 151; // survey date end -> surveyDateRange.dateEnd
 pub const ATTR_SURSTA: u16 = 152; // survey date start -> surveyDateRange.dateStart
 pub const ATTR_POSACC: u16 = 401; // positional accuracy -> M_QUAL horizontalPositionUncertainty override
@@ -537,13 +567,17 @@ pub const ATTR_HORCLR: u16 = 98; // horizontal clearance -> horizontalClearanceF
 pub const ATTR_VERCLR: u16 = 181; // vertical clearance -> verticalClearanceFixed
 pub const ATTR_VERCCL: u16 = 182; // vertical clearance closed -> verticalClearanceClosed
 pub const ATTR_VERCOP: u16 = 183; // vertical clearance open -> verticalClearanceOpen
+pub const ATTR_VERCSA: u16 = 184; // safe vertical clearance -> verticalClearanceSafe
 pub const ATTR_TOPSHP: u16 = 171; // topmark/daymark shape -> topmark.topmarkDaymarkShape
 pub const ATTR_COLOUR: u16 = 75; // colour -> topmark.colour (and the simple `colour`)
 pub const ATTR_CATLIT: u16 = 37; // category of light (1 directional, 6 air obstruction, 7 fog detector)
 pub const ATTR_CATMOR: u16 = 40; // category of mooring/warping facility -> MORFAC class routing
+pub const ATTR_CATCBL: u16 = 11; // category of cable -> categoryOfCable (4, 5 -> 10)
+pub const ATTR_CATPRA: u16 = 48; // category of production area -> also categoryOfOffshoreProductionArea
+pub const ATTR_CONRAD: u16 = 82; // radar conspicuous -> the boolean radarConspicuous
 pub const ATTR_CURVEL: u16 = 84; // current velocity (knots) -> speed.speedMaximum
 pub const ATTR_NATSUR: u16 = 113; // nature of surface (list) -> surfaceCharacteristics[].natureOfSurface
-pub const ATTR_VALLMA: u16 = 175; // value of local magnetic anomaly (deg) -> valueOfLocalMagneticAnomaly.magneticAnomalyValue
+pub const ATTR_VALLMA: u16 = 175; // value of local magnetic anomaly (minutes; S-101 has degrees) -> valueOfLocalMagneticAnomaly.magneticAnomalyValue
 pub const ATTR_SECTR1: u16 = 136; // sector limit one -> sectorLimitOne.sectorBearing
 pub const ATTR_SECTR2: u16 = 137; // sector limit two -> sectorLimitTwo.sectorBearing
 pub const ATTR_LITCHR: u16 = 107; // light characteristic -> lightCharacteristic
@@ -552,14 +586,29 @@ pub const ATTR_SIGGRP: u16 = 141; // signal group -> signalGroup
 pub const ATTR_SIGPER: u16 = 142; // signal period -> signalPeriod
 pub const ATTR_VALNMR: u16 = 178; // value of nominal range -> valueOfNominalRange
 pub const ATTR_CATCTR: u16 = 16; // category of control point -> categoryOfLandmark (S-65 §4.3: 1->22, 5->23)
-pub const ATTR_CATBRG: u16 = 9; // category of bridge -> openingBridge (2..8 = opening) + categoryOfOpeningBridge
+pub const ATTR_CATBRG: u16 = 9; // category of bridge -> openingBridge (2, 3, 4, 5, 7 = opening) + categoryOfOpeningBridge
+pub const ATTR_BOYSHP: u16 = 4; // buoy shape
+pub const ATTR_CATACH: u16 = 8; // category of anchorage (8 = small craft mooring -> MooringArea)
+pub const ATTR_CATDIS: u16 = 21; // category of distance mark -> distanceMarkVisible
+pub const ATTR_CATLMK: u16 = 35; // category of landmark (19 = windmotor -> WindTurbine)
+pub const ATTR_CATOBS: u16 = 42; // category of obstruction (6 = foul area -> defaultClearanceDepth, 7 = foul ground -> FoulGround)
+pub const ATTR_CATSPM: u16 = 66; // category of special purpose mark
+pub const ATTR_CATWED: u16 = 70; // category of weed/kelp (3 = sea grass -> Seagrass)
+pub const ATTR_COLPAT: u16 = 76; // colour pattern
 
 pub const OBJL_ADMARE: u16 = 1; // ADMARE: administration area
+pub const OBJL_ACHBRT: u16 = 3; // ACHBRT: -> AnchorBerth / MooringArea (CATACH 8)
+pub const OBJL_ACHARE: u16 = 4; // ACHARE: -> AnchorageArea / MooringArea (CATACH 8)
 pub const OBJL_CTRPNT: u16 = 33; // CTRPNT: control point -> Landmark (S-65 §4.3)
+pub const OBJL_BOYSPP: u16 = 19; // BOYSPP: -> SpecialPurposeGeneralBuoy / EmergencyWreckMarkingBuoy
 pub const OBJL_BRIDGE: u16 = 11; // BRIDGE: -> Bridge (line/area) / Landmark (point); openingBridge from CATBRG
 pub const OBJL_DAMCON: u16 = 38; // DAMCON: dam -> Dam (line/area) / Landmark (point, S-65 §4.8.15)
+pub const OBJL_DISMAR: u16 = 44; // DISMAR: distance mark
 pub const OBJL_LNDARE: u16 = 71; // LNDARE: land area (inTheWater land/water test)
 pub const OBJL_LIGHTS: u16 = 75; // LIGHTS: attribute-dependent class routing
+pub const OBJL_LNDMRK: u16 = 74; // LNDMRK: -> Landmark / WindTurbine (CATLMK 19)
+pub const OBJL_OBSTRN: u16 = 86; // OBSTRN: -> Obstruction / FoulGround (CATOBS 7)
+pub const OBJL_WEDKLP: u16 = 158; // WEDKLP: -> WeedKelp / Seagrass (CATWED 3)
 pub const OBJL_MORFAC: u16 = 84; // MORFAC: mooring/warping facility (CATMOR-routed)
 pub const OBJL_TOPMAR: u16 = 144; // TOPMAR: folded into its co-located buoy/beacon
 pub const OBJL_TSELNE: u16 = 145; // TSELNE: traffic separation line -> SeparationZoneOrLine
@@ -604,6 +653,9 @@ pub const Feature = struct {
     foid: u64 = 0,
     refs: []const SpatialRef = &.{}, // FSPT spatial pointers
     attrs: []const Attr = &.{}, // ATTF attributes
+    /// The attributes that the record names with no value: the value is not known
+    /// (S-57 Part 3, 2.1). They are not in `attrs`, so attr() reads them as absent.
+    unknown: []const u16 = &.{},
     frefs: []const FeatureRef = &.{}, // FFPT feature-to-feature object pointers
 
     pub fn attr(self: Feature, code: u16) ?[]const u8 {
@@ -635,6 +687,14 @@ pub const Cell = struct {
     /// Update files applied whole. Short of the chain supplied when one failed
     /// to merge, which stops the chain and keeps the cell.
     updates_applied: usize = 0,
+    /// The producer cancelled the chart (S-57 Appendix B.1, 5.7): an update
+    /// with edition 0 and no record beside its DSID. The features are those of
+    /// the chart before it, so a caller has to say that the chart is withdrawn.
+    cancelled: bool = false,
+    /// The records that the base states in DSSI and does not have: a file that
+    /// was cut between two records. 0 when all are there, or when DSSI states
+    /// no counts.
+    missing_records: u32 = 0,
     vectors: []VectorRecord,
     features: []const Feature,
     nodes: std.AutoHashMap(u64, LonLat), // (rcnm<<32|rcid) -> point (VI/VC)
@@ -646,13 +706,20 @@ pub const Cell = struct {
     /// S-57 App. B.1 Annex A §17 scn 2. Arena-backed (freed with the cell); empty for
     /// cells with no coast.
     coast_edges: std.AutoHashMapUnmanaged(u32, void) = .{},
+    /// The depth area edges that are the safety contour for some value of the
+    /// mariner, by edge RCID. Arena-backed.
+    safety_edges: safety.Edges = .empty,
+    /// The lines of `safety_edges` for each feature index, built once by the
+    /// baker (scene.buildSafetyRuns). null = assembled for each tile.
+    safety_runs: ?[]const []const safety.Run = null,
     /// FOID (LNAM composite key) -> index into `features`, built once from the
     /// flattened features. Resolves an FFPT feature-to-feature pointer's LNAM to the
     /// feature it references (Cell.featureIndexByFoid). Arena-backed (freed with the
     /// cell); empty for cells whose features carry no FOID. Last-wins on duplicate FOID,
     /// matching the update-merge index.
     foid_index: std.AutoHashMapUnmanaged(u64, usize) = .{},
-    /// Per-feature area representative (label) point, indexed by feature index; built
+    /// Per-feature anchor, indexed by feature index: the representative (label) point
+    /// of an area, or the middle of a line. Built
     /// once per cell by the baker (scene.buildLabelCache) so the per-tile emit reuses
     /// it instead of re-running the pole-of-inaccessibility (polylabel) search for every
     /// tile a feature touches — the dominant bake cost. null = not built (the live
@@ -673,7 +740,7 @@ pub const Cell = struct {
     /// True when this cell was assembled from a NATIVE S-101 dataset (s101.native)
     /// rather than parsed from an S-57 source. It carries the S-57 geometry model
     /// but its features draw their portrayal from S-101-native `adapter.Adapted`
-    /// (not `adaptCell`), so an `objl` may be a surrogate or 0 even though the
+    /// (`native_adapted`), so an `objl` may be a surrogate or 0 even though the
     /// feature has a valid S-101 class. Downstream code that would treat "no S-57
     /// class" as "unknown feature" must exempt native cells.
     native: bool = false,
@@ -684,6 +751,10 @@ pub const Cell = struct {
     /// which would report only the surrogate attributes. Arena-backed (freed with the cell).
     pick_class: ?[]const []const u8 = null,
     pick_json: ?[]const []const u8 = null,
+    /// The portrayal records of a native chart: a `*const []s101.adapter.Adapted`
+    /// in the arena. `adapter.adaptCell` gives them, so that no caller converts a
+    /// native chart as an S-57 one.
+    native_adapted: ?*const anyopaque = null,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Cell) void {
@@ -723,7 +794,7 @@ pub const Cell = struct {
 
     /// One edge's full coordinates: begin node + interior SG2D + end node,
     /// reversed if ornt==2. Returns a fresh slice (caller arena).
-    fn edgeCoordsRaw(self: Cell, a: Allocator, edge_rcid: u32, ornt: u8) ![]LonLat {
+    pub fn edgeCoordsRaw(self: Cell, a: Allocator, edge_rcid: u32, ornt: u8) ![]LonLat {
         const idx = self.edges.get(edge_rcid) orelse return &.{};
         const e = self.vectors[idx];
         var tmp = std.ArrayList(LonLat).empty;
@@ -1076,6 +1147,22 @@ pub const Cell = struct {
         return 0;
     }
 
+    /// True when the drawn edges of a line or an area have both a low-accuracy
+    /// QUAPOS and another one, so no value of `featureQuapos` is right for the
+    /// whole feature.
+    pub fn mixedQuapos(self: Cell, f: Feature) bool {
+        if (f.prim == 1) return false;
+        var low = false;
+        var other = false;
+        for (f.refs) |ref| {
+            if (ref.name.rcnm != RCNM_VE or ref.mask == 1 or ref.usag == 3) continue;
+            const idx = self.edges.get(ref.name.rcid) orelse continue;
+            if (isLowAccuracyQuapos(self.vectors[idx].quapos)) low = true else other = true;
+            if (low and other) return true;
+        }
+        return false;
+    }
+
     /// Bounding box of all vector coordinates (lon/lat). Returns null if empty.
     pub fn bounds(self: Cell) ?[4]f64 {
         var min_lon: f64 = 1e9;
@@ -1253,37 +1340,45 @@ fn parseAttrsKeepDel(a: Allocator, data: []const u8) ![]Attr {
 /// True when an ATTF/NATF field holds two bytes per character.
 ///
 /// S-57 clause 2.4 puts general text at lexical level 0, 1 or 2, and level 2 is
-/// UCS-2. At that level the unit terminator is the two-byte code unit 0x001F,
-/// so `1F 00` separates the values. A single-byte split resyncs one byte early
-/// on such a field and reads every ATTL after the first from the wrong offset.
+/// UCS-2. At that level the unit terminator is the code unit 0x001F, stored as
+/// the bytes `1F 00`, and it starts at an even distance from the start of the
+/// value. One byte 1F is half of a letter: U+011F, U+4E1F, U+1F00.
 ///
 /// DSSI states the level in NALL. A producer writing UCS-2 while leaving NALL
 /// at 0 has been reported, so the encoding comes from the field's own shape:
-/// every terminator followed by a NUL, and an even number of bytes between
-/// terminators. A single-byte field matches only if every one of its attribute
-/// codes is a multiple of 256 and every value has even length.
+/// each value ends at a two-byte terminator, and the last one ends the field.
+/// No byte is left after the last one. A single-byte field has no NUL in its
+/// text, and its last byte is a terminator, so it does not have this shape:
+/// the bytes `1F 00` are in it only as the attribute code 31.
 fn isDoubleByteField(data: []const u8) bool {
-    if (data.len < 4) return false;
     var off: usize = 0;
     var values: usize = 0;
-    var saw_nul = false;
-    while (off + 2 <= data.len) {
-        // At this level the field terminator is 1E 00, and the ISO 8211 layer
-        // strips a single-byte FT only, so the two bytes are still here.
-        if (data[off] == iso.FT) break;
+    while (off < data.len) {
+        if (isUcs2FieldEnd(data, off)) break;
+        if (off + 2 > data.len) return false;
         off += 2; // ATTL
-        const end = std.mem.indexOfScalarPos(u8, data, off, iso.UT) orelse return false;
-        if ((end - off) % 2 != 0) return false;
+        const end = ucs2ValueEnd(data, off) orelse return false;
         values += 1;
-        if (end + 1 >= data.len) break; // the field ends at this terminator
-        if (data[end + 1] != 0x00) return false;
-        saw_nul = true;
         off = end + 2;
     }
-    // A single-byte field whose one value happens to have even length ends at
-    // its terminator with no NUL after it, so at least one terminator has to
-    // carry the second byte.
-    return values > 0 and saw_nul;
+    return values > 0;
+}
+
+/// The offset of the two-byte unit terminator that ends the UCS-2 value at
+/// `start`, or null when the value has none.
+fn ucs2ValueEnd(data: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i + 2 <= data.len) : (i += 2) {
+        if (data[i] == iso.UT and data[i + 1] == 0x00) return i;
+    }
+    return null;
+}
+
+/// True at the two-byte field terminator `1E 00`. The ISO 8211 layer strips a
+/// single-byte terminator only, so these bytes are still in the field. They
+/// are the last bytes of it: anywhere else they are the attribute code 30.
+fn isUcs2FieldEnd(data: []const u8, off: usize) bool {
+    return off + 2 == data.len and data[off] == iso.FT and data[off + 1] == 0x00;
 }
 
 /// UCS-2 (lexical level 2) attribute text as UTF-8. An unpaired surrogate or an
@@ -1321,10 +1416,10 @@ fn parseAttrs(a: Allocator, data: []const u8, keep_del: bool) ![]Attr {
     if (isDoubleByteField(data)) {
         var off2: usize = 0;
         while (off2 + 2 <= data.len) {
-            if (data[off2] == iso.FT) break; // the field's own 1E 00
+            if (isUcs2FieldEnd(data, off2)) break;
             const code = u16le(data, off2);
             off2 += 2;
-            const end = std.mem.indexOfScalarPos(u8, data, off2, iso.UT) orelse data.len;
+            const end = ucs2ValueEnd(data, off2) orelse break;
             const val = data[off2..end];
             if (val.len > 0 and (keep_del or !isDelMarker(val)))
                 try list.append(a, .{ .code = code, .value = try ucs2ToUtf8(a, val) });
@@ -1396,8 +1491,8 @@ fn mergeNatf(a: Allocator, attf: []const Attr, natf_data: []const u8) ![]Attr {
 
 /// The attribute DELTA an update's MODIFY carries: ATTF + NATF parsed with the
 /// DEL (0x7F) tombstones kept, so mergeAttrDelta can see deletions. ATTF wins
-/// on a code NATF repeats, like mergeNatf. Empty ATVLs stay dropped — an empty
-/// value is "absent", not "delete"; removal is the DEL marker (§8.4.2.2).
+/// on a code NATF repeats, like mergeNatf. An empty ATVL is not in the delta:
+/// unknownAttrs gives it.
 fn parseAttrDelta(a: Allocator, attf: ?[]const u8, natf: ?[]const u8) ![]Attr {
     const at: []Attr = if (attf) |d| try parseAttrsKeepDel(a, d) else &.{};
     const nd = natf orelse return at;
@@ -1431,6 +1526,52 @@ fn mergeAttrDelta(a: Allocator, base: []const Attr, delta: []const Attr) ![]Attr
             list.appendAssumeCapacity(d);
     }
     return list.items;
+}
+
+/// The codes of the attributes that `fields` (ATTF and NATF) name with no value,
+/// without those of `attrs`: a code can repeat with a value.
+fn unknownAttrs(a: Allocator, fields: [2]?[]const u8, attrs: []const Attr) ![]const u16 {
+    var list = std.ArrayList(u16).empty;
+    for (fields) |field| {
+        const data = field orelse continue;
+        const two = isDoubleByteField(data);
+        var off: usize = 0;
+        while (off + 2 <= data.len) {
+            if (two and isUcs2FieldEnd(data, off)) break;
+            const code = u16le(data, off);
+            off += 2;
+            const end = (if (two) ucs2ValueEnd(data, off) else std.mem.indexOfScalarPos(u8, data, off, iso.UT)) orelse break;
+            if (end == off and !hasCode(attrs, code) and std.mem.indexOfScalar(u16, list.items, code) == null)
+                try list.append(a, code);
+            off = end + @as(usize, if (two) 2 else 1);
+        }
+    }
+    return list.items;
+}
+
+fn hasCode(attrs: []const Attr, code: u16) bool {
+    for (attrs) |at| if (at.code == code) return true;
+    return false;
+}
+
+/// Apply the attributes of a MODIFY to a feature (S-57 8.4.2.2 a). An attribute
+/// with no value in the update replaces the old value too: it is not known from
+/// there on.
+fn applyAttrs(a: Allocator, ex: *Feature, attf: ?[]const u8, natf: ?[]const u8) !void {
+    const delta = try parseAttrDelta(a, attf, natf);
+    const unknown = try unknownAttrs(a, .{ attf, natf }, delta);
+    if (delta.len == 0 and unknown.len == 0) return;
+    var kept = std.ArrayList(u16).empty;
+    for (ex.unknown) |code| {
+        if (!hasCode(delta, code) and std.mem.indexOfScalar(u16, unknown, code) == null) try kept.append(a, code);
+    }
+    try kept.appendSlice(a, unknown);
+    var base = std.ArrayList(Attr).empty;
+    for (ex.attrs) |at| {
+        if (std.mem.indexOfScalar(u16, unknown, at.code) == null) try base.append(a, at);
+    }
+    ex.attrs = try mergeAttrDelta(a, base.items, delta);
+    ex.unknown = kept.items;
 }
 
 /// ATTV holds the spatial-level attributes. Quality of position lives on the
@@ -1612,6 +1753,9 @@ pub const Dsid = struct {
     updn: []const u8 = "",
     isdt: []const u8 = "",
     agen: u16 = 0,
+    /// PROF, the application profile: 1 a base chart (EN), 2 an update (ER),
+    /// 0 when the record ends before it.
+    prof: u8 = 0,
 };
 
 fn parseDSID(a: Allocator, data: []const u8) ?Dsid {
@@ -1646,6 +1790,7 @@ fn parseDSID(a: Allocator, data: []const u8) ?Dsid {
     off += 1; // PRSP
     _ = ascii(data, &off); // PSDN
     _ = ascii(data, &off); // PRED
+    if (off < data.len) d.prof = data[off];
     off += 1; // PROF
     if (off + 2 <= data.len) d.agen = u16le(data, off);
     return d;
@@ -1654,8 +1799,7 @@ fn parseDSID(a: Allocator, data: []const u8) ?Dsid {
 /// A cell's identity + coverage, cheaply peeked (no topology): DSID after the
 /// update chain, DSPM scale, and the geometry bounding box. The edition comes
 /// from the base. The update number and the issue date come from the last
-/// update that gives them. An update does not change the edition: NOAA
-/// writes EDTN 0 in each update. Strings are allocator-owned. Null if
+/// update that gives them. An update does not change the edition. Strings are allocator-owned. Null if
 /// unparseable.
 pub const CellInfo = struct {
     name: []const u8 = "", // DSNM stem (extension trimmed)
@@ -2084,6 +2228,7 @@ fn mergeFile(
             if (flds.ffpt) |ff| f.frefs = try parseFFPT(a, ff);
             if (flds.attf) |at| f.attrs = try parseATTF(a, at);
             if (flds.natf) |nt| f.attrs = try mergeNatf(a, f.attrs, nt);
+            f.unknown = try unknownAttrs(a, .{ flds.attf, flds.natf }, f.attrs);
 
             if (ruin == 3) {
                 // MODIFY of an absent feature errors (updates.go:202) -> cell dropped.
@@ -2109,8 +2254,7 @@ fn mergeFile(
                     // every attribute an update didn't restate: an LNM buoy
                     // reposition kept OBJNAM/SORDAT/SORIND/STATUS, lost
                     // BOYSHP/COLOUR/SCAMIN, and portrayed as QUESMRK1 for good.
-                    const delta = try parseAttrDelta(a, flds.attf, flds.natf);
-                    if (delta.len > 0) ex.attrs = try mergeAttrDelta(a, ex.attrs, delta);
+                    try applyAttrs(a, ex, flds.attf, flds.natf);
                 } else return error.ModifyMissingFeature;
                 continue;
             }
@@ -2137,11 +2281,6 @@ fn mergeFile(
     }
 }
 
-/// Parse an S-57 base cell and apply its sequential update files (.001, .002, …
-/// in order). Updates are merged at the record level (S-57 §8.4): insert / delete
-/// / modify by (RCNM,RCID) for features and vectors alike, with SGCC/FSPC control
-/// fields for indexed coordinate/pointer edits. Pass an empty `updates` for a
-/// plain base cell.
 /// The identity and coordinate factors an update file declares, read before it
 /// is applied. S-57 3.2.1 and 3.3 scope COMF and SOMF to the data set, and an
 /// update file is its own data set, so its coordinates are only decodable with
@@ -2149,8 +2288,24 @@ fn mergeFile(
 const UpdateHeader = struct {
     edtn: []const u8 = "",
     updn: []const u8 = "",
+    isdt: []const u8 = "",
     params: ?DatasetParams = null,
+    /// The records after the DSID, up to the first: 0 in a file that has none.
+    records: usize = 0,
 };
+
+/// True for the edition 0, which only a cancellation has.
+fn editionZero(edtn: []const u8) bool {
+    const n = std.fmt.parseInt(u32, std.mem.trim(u8, edtn, " "), 10) catch return false;
+    return n == 0;
+}
+
+/// True when both are dates (YYYYMMDD) and `d` is the earlier one.
+pub fn dateBefore(d: []const u8, than: []const u8) bool {
+    const x = std.fmt.parseInt(u32, std.mem.trim(u8, d, " "), 10) catch return false;
+    const y = std.fmt.parseInt(u32, std.mem.trim(u8, than, " "), 10) catch return false;
+    return x < y;
+}
 
 fn peekUpdateHeader(a: Allocator, bytes: []const u8) UpdateHeader {
     var h = UpdateHeader{};
@@ -2161,38 +2316,83 @@ fn peekUpdateHeader(a: Allocator, bytes: []const u8) UpdateHeader {
         if (h.params == null) {
             if (rec.field("DSPM")) |d| h.params = parseDSPM(d);
         }
+        if (h.records == 0 and (rec.field("FRID") != null or rec.field("VRID") != null)) h.records = 1;
         if (!seen_dsid) {
             if (rec.field("DSID")) |d| {
                 seen_dsid = true;
                 if (parseDSID(a, d)) |pd| {
                     h.edtn = pd.edtn;
                     h.updn = pd.updn;
+                    h.isdt = pd.isdt;
                 }
             }
         }
-        if (h.params != null and seen_dsid) break;
+        if (h.params != null and seen_dsid and h.records > 0) break;
     }
     return h;
+}
+
+/// The number that an update file states in UPDN, 0 when it states none.
+pub fn peekUpdateNumber(bytes: []const u8) u32 {
+    var buf: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    const h = peekUpdateHeader(fixed.allocator(), bytes);
+    return std.fmt.parseInt(u32, std.mem.trim(u8, h.updn, " "), 10) catch 0;
 }
 
 /// True when a base and an update name different editions, so the update was
 /// written against other data.
 ///
-/// An update need not repeat the edition. NOAA writes EDTN 0 on an update that
-/// leaves the edition alone, beside a base at edition 10, and blank appears
-/// too. Only two stated editions can disagree. The compare is numeric, so a
-/// producer padding the field does not read as a different edition.
+/// Edition 0 is the cancellation of the chart, whatever its edition, and a
+/// blank one names none. Only two stated editions can disagree. The compare is
+/// numeric, so a producer padding the field does not read as a different edition.
 fn edtnDiffers(base_edtn: []const u8, upd_edtn: []const u8) bool {
     const b = std.mem.trim(u8, base_edtn, " ");
     const u = std.mem.trim(u8, upd_edtn, " ");
     if (b.len == 0 or u.len == 0) return false;
     const bn = std.fmt.parseInt(u32, b, 10) catch return !std.mem.eql(u8, b, u);
     const un = std.fmt.parseInt(u32, u, 10) catch return !std.mem.eql(u8, b, u);
-    if (un == 0) return false; // the update names no edition
+    if (un == 0) return false; // the cancellation
     return bn != un;
 }
 
+/// What the reader did with one update file.
+pub const UpdateResult = enum {
+    applied,
+    /// The base has this update: it is a re-issue, which has the number of the
+    /// last update in it (S-57 Appendix B.1, 5.7).
+    in_base,
+    /// An update before it is missing or did not apply.
+    gap,
+    /// The update is of another edition than the base.
+    other_edition,
+    /// The update is of a chart with another name.
+    other_chart,
+    /// The update has other coordinate factors than the base. Only in S-57: a
+    /// native S-101 file is decoded with its own.
+    other_factors,
+    /// The file does not read as an update of this chart.
+    damaged,
+};
+
+/// Parse an S-57 base cell and apply its sequential update files (.001, .002, …
+/// in order). Updates are merged at the record level (S-57 §8.4): insert / delete
+/// / modify by (RCNM,RCID) for features and vectors alike, with SGCC/FSPC control
+/// fields for indexed coordinate/pointer edits. Pass an empty `updates` for a
+/// plain base cell.
 pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []const []const u8) !Cell {
+    return parseCellResults(gpa, base_bytes, updates, null);
+}
+
+/// parseCellWithUpdates, with the result of each update in `results`, which
+/// has the length of `updates`.
+///
+/// A base with no feature record is `error.NoFeatures`: a chart has at least
+/// the feature of its coverage, and an empty chart reads as open water. The
+/// one exception is a base that is itself a cancellation: edition 0 and no
+/// record. An update in the place of the base is `error.UpdateAsBase`.
+pub fn parseCellResults(gpa: Allocator, base_bytes: []const u8, updates: []const []const u8, results: ?[]UpdateResult) !Cell {
+    if (results) |rs| std.debug.assert(rs.len == updates.len);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -2203,6 +2403,7 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
     var dsid = Dsid{};
     var nfeat_hint: usize = 0; // DSSI record counts, to pre-size the merge indices
     var nvec_hint: usize = 0;
+    var stated: u64 = 0; // the records that DSSI states
     {
         // Lazy: DSPM + DSID sit in the first data records, so walk them in
         // place instead of arena-building the whole record model. Strict walk
@@ -2233,6 +2434,7 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
                         // The sums are u64, so four u32 counts cannot overflow
                         // on a 32-bit target before the clamp.
                         const cap: u64 = base_bytes.len / 24;
+                        for (0..8) |k| stated += u32le(ds, 3 + 4 * k);
                         nfeat_hint = @intCast(@min(@as(u64, u32le(ds, 3)) + u32le(ds, 7) + u32le(ds, 11) + u32le(ds, 15), cap));
                         nvec_hint = @intCast(@min(@as(u64, u32le(ds, 19)) + u32le(ds, 23) + u32le(ds, 27) + u32le(ds, 31), cap));
                     }
@@ -2261,11 +2463,15 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
         try vecs.ensureTotalCapacity(a, nvec_hint);
     }
 
+    if (dsid.prof == 2) return error.UpdateAsBase;
     try mergeFile(a, &feats, &fidx, &vecs, &vidx, base_bytes, comf, somf, false);
+    var cancelled = editionZero(dsid.edtn) and feats.items.len == 0 and vecs.items.len == 0;
+    if (feats.items.len == 0 and !cancelled) return error.NoFeatures;
+    const missing_records = std.math.lossyCast(u32, stated -| (feats.items.len + vecs.items.len));
 
-    // A broken update stops the chain and keeps the cell. A cell applied
+    // A broken update ends the sequence and keeps the cell. A cell applied
     // through update 3 is a chart, and dropping it because update 4 is corrupt
-    // leaves the mariner with none. chart.readCellFiles applies the same
+    // leaves the mariner with none. s101.source.read applies the same
     // policy for the read; this is the parse.
     //
     // mergeFile edits feats and vecs in place, so a file that fails part way
@@ -2273,31 +2479,83 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
     // before each file and restore them on failure, which leaves the cell at
     // the last update that applied whole.
     var applied: usize = 0;
+    var stopped = false; // a file before this one did not apply
     // The update number the chain has reached. S-57 8.4.2.1 applies updates in
     // sequence, so the next file has one higher.
     var last_updn: u32 = std.fmt.parseInt(u32, std.mem.trim(u8, dsid.updn, " "), 10) catch 0;
     const base_edtn = dsid.edtn;
-    for (updates) |u| {
+    const base_isdt = dsid.isdt;
+    for (updates, 0..) |u, ui| {
+        var result: UpdateResult = .damaged;
+        defer if (results) |rs| {
+            rs[ui] = result;
+        };
         // Read what the file says about itself before applying any of it. A
-        // mismatch stops the chain and keeps the cell, the same policy a merge
-        // failure follows below.
+        // file that does not follow is passed over, and the chart stays at the
+        // last update that applied. `last_updn` stays too, so the next file
+        // applies only when it is the one that follows.
         const uh = peekUpdateHeader(a, u);
         if (uh.params) |up| {
             // Decoding this file's coordinates with the base factors scales
             // them wrong, and degToE7 clamps the extreme case rather than
             // failing, so the error reads as a plausible position.
-            if (up.comf != params.comf or up.somf != params.somf) break;
+            if (up.comf != params.comf or up.somf != params.somf) {
+                result = .other_factors;
+                stopped = true;
+                continue;
+            }
         }
-        if (edtnDiffers(base_edtn, uh.edtn)) break;
-        if (uh.updn.len > 0) {
-            const got = std.fmt.parseInt(u32, std.mem.trim(u8, uh.updn, " "), 10) catch break;
-            // No update can follow the largest UPDN value, so a
-            // file claiming to is corrupt or hostile. Stopping here also keeps
-            // the add below from overflowing, which panics in a safe build and
-            // ends the whole bake run over one bad file.
-            if (last_updn == std.math.maxInt(u32)) break;
-            if (got != last_updn + 1) break;
-            last_updn = got;
+        if (edtnDiffers(base_edtn, uh.edtn)) {
+            result = .other_edition;
+            stopped = true;
+            continue;
+        }
+        var number = last_updn;
+        const updn = std.mem.trim(u8, uh.updn, " ");
+        if (updn.len > 0) {
+            number = std.fmt.parseInt(u32, updn, 10) catch {
+                stopped = true;
+                continue;
+            };
+            if (number <= last_updn) {
+                result = .in_base;
+                continue;
+            }
+        }
+        // A cancellation states the edition 0 and not the one that it ends, so
+        // only its date tells whose it is. One of an earlier edition can stay
+        // in the folder of a new base, which then has the later date.
+        if (editionZero(uh.edtn) and dateBefore(uh.isdt, base_isdt)) {
+            result = .other_edition;
+            stopped = true;
+            continue;
+        }
+        if (updn.len > 0) {
+            // `last_updn` is below `number` here, so the add cannot overflow.
+            if (number != last_updn + 1) {
+                // The chart is withdrawn whatever the files before this one say.
+                if (editionZero(uh.edtn)) cancelled = true;
+                result = .gap;
+                stopped = true;
+                continue;
+            }
+        } else if (stopped) {
+            // The file states no number, so nothing shows that it follows.
+            result = .gap;
+            continue;
+        }
+
+        // Edition 0 only cancels a chart (S-57 Appendix B.1, 5.7), and such a
+        // file has no records. One that has some cancels the chart too. Its
+        // records stay out, so the chart keeps its last features.
+        if (editionZero(uh.edtn) and uh.records > 0) {
+            cancelled = true;
+            applied += 1;
+            last_updn = number;
+            result = .applied;
+            if (uh.updn.len > 0) dsid.updn = uh.updn;
+            if (uh.isdt.len > 0) dsid.isdt = uh.isdt;
+            continue;
         }
 
         const feats_snap = try gpa.dupe(?Feature, feats.items);
@@ -2319,13 +2577,17 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
             fidx = fidx_snap;
             vidx.deinit();
             vidx = vidx_snap;
-            break;
+            stopped = true;
+            continue;
         }
         applied += 1;
+        last_updn = number;
+        result = .applied;
+        if (uh.records == 0 and editionZero(uh.edtn)) cancelled = true;
 
         // Merge the update's DSID: a non-empty UPDN or ISDT revises the base.
-        // The edition stays the base's: an update with EDTN 0 names no
-        // edition, and edtnDiffers stopped any update of another edition.
+        // The edition stays the base's: EDTN 0 is a cancellation, and
+        // edtnDiffers passed over any update of another edition.
         // The update just strict-parsed cleanly in mergeFile, so the tolerant
         // walk here sees the same records.
         var uit = iso.iterate(u);
@@ -2397,7 +2659,7 @@ pub fn parseCellWithUpdates(gpa: Allocator, base_bytes: []const u8, updates: []c
         if (f.foid != 0) try foid_index.put(a, f.foid, i);
     }
 
-    return .{ .params = params, .dsid = dsid, .updates_applied = applied, .vectors = vectors.items, .features = features.items, .nodes = nodes, .edges = edges, .sounding_vecs = sounding_vecs, .coast_edges = coast_edges, .foid_index = foid_index, .arena = arena };
+    return .{ .params = params, .dsid = dsid, .updates_applied = applied, .cancelled = cancelled, .missing_records = missing_records, .vectors = vectors.items, .features = features.items, .nodes = nodes, .edges = edges, .sounding_vecs = sounding_vecs, .coast_edges = coast_edges, .safety_edges = try safety.edges(a, gpa, features.items, null), .foid_index = foid_index, .arena = arena };
 }
 
 // ---- tests --------------------------------------------------------------
@@ -2783,6 +3045,29 @@ test "parseATTF drops an empty ATVL (matches oracle valueEnd > offset)" {
     try std.testing.expectEqualStrings("5", f.attr(87).?);
 }
 
+test "an attribute with no value is unknown, and an update can make it so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // VALSOU (179) and OBJNAM (116) have no value, DRVAL1 (87) has one.
+    const attf = [_]u8{ 179, 0, iso.UT, 87, 0, '5', iso.UT, 116, 0, iso.UT };
+    // NATF at lexical level 2: NOBJNM (301) has no value, NINFOM (300) has "a".
+    const natf = [_]u8{ 0x2D, 1, iso.UT, 0, 0x2C, 1, 'a', 0, iso.UT, 0 };
+    var f = Feature{ .rcnm = 100, .rcid = 1, .prim = 1, .objl = 0 };
+    f.attrs = try mergeNatf(a, try parseATTF(a, &attf), &natf);
+    f.unknown = try unknownAttrs(a, .{ &attf, &natf }, f.attrs);
+    try std.testing.expectEqualSlices(u16, &.{ 179, 116, 301 }, f.unknown);
+    try std.testing.expectEqualStrings("a", f.attr(300).?);
+
+    // The update gives VALSOU a value, takes the value of DRVAL1, deletes
+    // OBJNAM, and says nothing about NOBJNM.
+    const update = [_]u8{ 179, 0, '7', iso.UT, 87, 0, iso.UT, 116, 0, 0x7F, iso.UT };
+    try applyAttrs(a, &f, &update, null);
+    try std.testing.expectEqualSlices(u16, &.{ 301, 87 }, f.unknown);
+    try std.testing.expectEqualStrings("7", f.attr(179).?);
+    try std.testing.expect(f.attr(87) == null and f.attr(116) == null);
+}
+
 test "parseATTF drops an S-57 DEL (0x7F) attribute-delete marker" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3114,6 +3399,8 @@ test "pointInRings: inside, outside, and inside a hole" {
 test {
     _ = iso8211;
     _ = decode;
+    _ = write;
+    _ = describe;
 }
 
 test "a catalogue entry naming a file outside the exchange set is dropped" {
@@ -3225,7 +3512,7 @@ test "a spatial MODIFY carrying ATTV updates QUAPOS" {
 }
 
 test "a broken update stops the chain and keeps the cell" {
-    // chart.readCellFiles sets the policy for the read: an ENC applied
+    // s101.source.read sets the policy for the read: an ENC applied
     // through update 3 is a chart. The parse dropped the whole cell instead,
     // base included, when a later update failed to merge.
     const gpa = std.testing.allocator;
@@ -3315,7 +3602,7 @@ test "an update out of sequence or against another edition stops the chain" {
     defer applied_cell.deinit();
     try std.testing.expectEqual(@as(usize, 1), applied_cell.updates_applied);
 
-    // The same file twice: the second gives update 1 again, so the chain stops
+    // The same file twice: the second gives update 1 again, so it is not used
     // and its edits do not run a second time.
     var twice = try parseCellWithUpdates(gpa, base.items, &.{ ok_u.items, ok_u.items });
     defer twice.deinit();
@@ -3333,10 +3620,7 @@ test "an update out of sequence or against another edition stops the chain" {
     defer other_edition.deinit();
     try std.testing.expectEqual(@as(usize, 0), other_edition.updates_applied);
 
-    // An update leaving the edition alone applies. NOAA writes EDTN 0 on such
-    // an update, beside a base at edition 2, and reading the 0 as a different
-    // edition dropped the update from 184 of the 2129 cells in one exchange
-    // set that carry one.
+    // An update with edition 0 applies: the 0 is not another edition.
     var edtn_zero = std.ArrayList(u8).empty;
     defer edtn_zero.deinit(gpa);
     var b4: [64]u8 = undefined;
@@ -3430,11 +3714,13 @@ test "a sounding-only cell reports an extent" {
     std.mem.writeInt(i32, sg3d[16..20], -763000000, .little); // lon -76.3
     std.mem.writeInt(i32, sg3d[20..24], 74, .little);
     const vrid = [_]u8{ 110, 1, 0, 0, 0, 1, 0, 1 }; // RCNM=VI RCID=1 insert
+    const frid = [_]u8{ 100, 9, 0, 0, 0, 1, 2, 129, 0, 1, 0, 1 }; // SOUNDG
 
     var base = std.ArrayList(u8).empty;
     defer base.deinit(gpa);
     try iso.writeRecord(gpa, &base, 'L', &.{.{ .tag = "0000", .data = "0000;&   " }});
     try iso.writeRecord(gpa, &base, 'D', &.{ .{ .tag = "VRID", .data = &vrid }, .{ .tag = "SG3D", .data = &sg3d } });
+    try iso.writeRecord(gpa, &base, 'D', &.{.{ .tag = "FRID", .data = &frid }});
 
     var cell = try parseCellWithUpdates(gpa, base.items, &.{});
     defer cell.deinit();
@@ -3499,6 +3785,15 @@ test "a single-byte attribute field is left alone" {
     try std.testing.expectEqual(@as(usize, 2), ta.len);
     try std.testing.expectEqualStrings("Bay", ta[0].value);
     try std.testing.expectEqualStrings("3", ta[1].value);
+
+    // The attribute code 31 has the bytes of a two-byte terminator. Here it
+    // has no value, after a value of odd length.
+    const hulk = [_]u8{ 75, 0, '3', iso.UT, 31, 0, iso.UT };
+    try std.testing.expect(!isDoubleByteField(&hulk));
+    const ha = try parseATTF(a, &hulk);
+    try std.testing.expectEqual(@as(usize, 1), ha.len);
+    try std.testing.expectEqualStrings("3", ha[0].value);
+    try std.testing.expectEqualSlices(u16, &.{31}, try unknownAttrs(a, .{ &hulk, null }, ha));
 }
 
 test "a UCS-2 field keeps its two-byte field terminator" {
@@ -3514,6 +3809,34 @@ test "a UCS-2 field keeps its two-byte field terminator" {
     try std.testing.expectEqual(@as(usize, 1), attrs.len);
     try std.testing.expectEqual(@as(u16, 300), attrs[0].code);
     try std.testing.expectEqualStrings("\u{6A2A}\u{6C99}\u{951A}\u{5730}\u{897F}\u{533A}", attrs[0].value);
+}
+
+test "a UCS-2 letter with the byte of a terminator does not end its value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The letters hold the byte 1F or 1E in the low half (U+011F, U+4E1F,
+    // U+041E) or in the high half (U+1F00, U+1E00), next to a 00 in the last.
+    const names = [_][]const u8{ "Bo\u{11F}az", "\u{4E1F}\u{5931}", "\u{41E} \u{41E}", "\u{1F00}", "\u{1E00}\u{1F00}a" };
+    for (names) |name| {
+        var field = std.ArrayList(u8).empty;
+        for ([_]u16{ ATTR_NOBJNM, 300 }) |code| {
+            try field.appendSlice(a, &.{ @truncate(code), @truncate(code >> 8) });
+            var it = (try std.unicode.Utf8View.init(name)).iterator();
+            while (it.nextCodepoint()) |cp| try field.appendSlice(a, &.{ @truncate(cp), @truncate(cp >> 8) });
+            try field.appendSlice(a, &.{ iso.UT, 0 });
+        }
+        for (0..2) |k| { // with no field terminator, then with one
+            if (k == 1) try field.appendSlice(a, &.{ iso.FT, 0 });
+            const attrs = try parseATTF(a, field.items);
+            try std.testing.expectEqual(@as(usize, 2), attrs.len);
+            for (attrs, [_]u16{ ATTR_NOBJNM, 300 }) |at, code| {
+                try std.testing.expectEqual(code, at.code);
+                try std.testing.expectEqualStrings(name, at.value);
+            }
+        }
+    }
 }
 
 test "parseCatalog rejects bytes that are not a catalogue" {

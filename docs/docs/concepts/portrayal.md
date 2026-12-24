@@ -4,7 +4,7 @@ Portrayal is the step that decides how to draw each feature: its symbol, its col
 
 ## The S-101 Portrayal Catalogue
 
-The catalogue is a set of Lua rule files, SVG symbols, line styles, area fills, and a color profile. The IHO publishes it with S-101. The build of tile57 embeds the catalogue from `vendor/S-101_Portrayal-Catalogue`, and runs the rules in embedded Lua 5.4.
+The catalogue is a set of Lua rule files, SVG symbols, line styles, area fills, and a color profile. The IHO publishes it with S-101. The build of tile57 embeds the release 2.1.0 of the catalogue from `vendor/S-101_Portrayal-Catalogue`, and runs the rules with no change in embedded Lua 5.4.
 
 For each feature, a rule writes portrayal instructions. `tile57 explore` shows them:
 
@@ -51,9 +51,6 @@ The soundings have their own switch, `soundings`, because a mariner often wants 
 |---|---|
 | ![Standard](../img/gen/annapolis-standard.png) | ![All categories](../img/gen/annapolis-soundings.png) |
 
-> [!NOTE]
-> Issue [#80](https://github.com/beetlebugorg/tile57/issues/80) is open: with `soundings` 1 and the category Standard, the PNG and PDF outputs show the soundings, and the generated MapLibre style does not.
-
 ## Depths and contours
 
 The mariner sets four depths, in meters:
@@ -63,13 +60,15 @@ The mariner sets four depths, in meters:
 | `shallow_contour` | `--shallow` | 2 | The border between the shallow and the very shallow water colors. |
 | `safety_contour` | `--safety` | 10 | The safety contour: a thick line, and the border between the safe and the unsafe water colors. |
 | `deep_contour` | `--deep` | 30 | The border between the medium and the deep water colors. |
-| `safety_depth` | `--safety-depth` | 10 | The depth at which a sounding changes from bold (shallower) to faint (deeper). |
+| `safety_depth` | `--safety-depth` | 10 | The depth at which a sounding changes from bold (shallower) to faint (deeper), and the symbol of a danger from DANGER01 to DANGER02. |
 
 `four_shade_water` (default on) uses four water colors. `depth_unit` sets meters or feet (`--feet`). This render has the safety contour at 5 m and depths in feet:
 
 ![The sample chart with a safety contour of 5 m and depths in feet](../img/gen/annapolis-safety-5-feet.png)
 
-A render of a raw chart runs the rules with these values, as an ECDIS does. A baked archive has the results of the rules at the bake. The style and the renderers change the parts that the tiles keep as fields: the water colors from `drval1` and `drval2`, and the soundings in meters and in feet.
+A render of a raw chart runs the rules with these values, as an ECDIS does. A baked archive has the results of the rules at the bake. The style and the renderers change the parts that the tiles keep as fields: the water colors from `drval1` and `drval2`, the safety contour from the layer `safety_contour`, and the soundings in meters and in feet.
+
+An obstruction, a wreck, or an underwater rock at or above the safety contour, in water that is safe, shows as an isolated danger (symbol ISODGR01) in the category Base. The bake keeps each result of these rules, so a baked archive and the style select the symbol with the safety contour of the mariner too ([Dangers](../tile-schema.md#dangers)). `show_isolated_dangers_shallow` shows the symbol for the dangers in unsafe water too, with the category Standard on or off. It is on by default, and `--no-shallow-dangers` turns it off.
 
 ## Other settings
 
@@ -78,6 +77,8 @@ A render of a raw chart runs the rules with these values, as an ECDIS does. A ba
 | `boundary_style` | `--plain` | Plain or symbolized boundaries of areas. |
 | `simplified_points` | `--simplified` | Simplified symbols in place of the symbols of the paper chart. |
 | `text_names`, `text_other`, `show_light_descriptions` | `--no-names`, `--no-other-text`, `--no-light-text` | The groups of text. |
+| `official_text` | `--official-text` | The labels as the S-101 rules write them (`by Six`, `S`), in place of the readable form (`Six`, `sand`). |
+| `shallow_pattern` | `--shallow-pattern` | The pattern `DIAMOND1` on each depth area that is not deeper than the safety contour. The default is off. |
 | `data_quality` | `--dq` | The overlay of the quality of the data (the patterns of M_QUAL). |
 | `preferred_language` | `--language` | The language of names, as an ISO 639-2 code. |
 | `size_scale` | `--scale` | The physical size of symbols and text. |
